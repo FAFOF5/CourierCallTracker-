@@ -27,23 +27,36 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
         val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+        @Suppress("DEPRECATION")
+        val incomingExtraNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+
+        val settings = AppSettingsStore(context)
 
         when (state) {
+            TelephonyManager.EXTRA_STATE_RINGING -> {
+                if (settings.floatingOverlayEnabled && !incomingExtraNumber.isNullOrBlank()) {
+                    launchOverlayImmediate(context, incomingExtraNumber)
+                }
+            }
+
             TelephonyManager.EXTRA_STATE_OFFHOOK -> {
                 val timerIntent = Intent(context, ShiftForegroundService::class.java).apply {
                     action = ShiftForegroundService.ACTION_START_RING_TIMER
                 }
                 context.startService(timerIntent)
 
-                val settings = AppSettingsStore(context)
                 if (settings.floatingOverlayEnabled) {
-                    val pendingResult = goAsync()
-                    CoroutineScope(Dispatchers.IO).launch {
-                        try {
-                            delay(800L)
-                            showOverlayForActiveNumber(context)
-                        } finally {
-                            pendingResult.finish()
+                    if (!incomingExtraNumber.isNullOrBlank()) {
+                        launchOverlayImmediate(context, incomingExtraNumber)
+                    } else {
+                        val pendingResult = goAsync()
+                        CoroutineScope(Dispatchers.IO).launch {
+                            try {
+                                delay(450L)
+                                showOverlayFromRecentCallLog(context)
+                            } finally {
+                                pendingResult.finish()
+                            }
                         }
                     }
                 }
@@ -55,15 +68,10 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                 }
                 context.startService(stopIntent)
 
-                val hideOverlayIntent = Intent(context, FloatingOverlayService::class.java).apply {
-                    action = FloatingOverlayService.ACTION_HIDE
-                }
-                context.startService(hideOverlayIntent)
-
                 val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        delay(1500L)
+                        delay(1200L)
                         processLastCall(context)
                     } finally {
                         pendingResult.finish()
@@ -73,7 +81,17 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
         }
     }
 
-    private suspend fun showOverlayForActiveNumber(context: Context) {
+    private fun launchOverlayImmediate(context: Context, rawPhone: String) {
+        val clean = AppDatabase.normalizePhone(rawPhone)
+        if (clean.isBlank()) return
+        val overlayIntent = Intent(context, FloatingOverlayService::class.java).apply {
+            action = FloatingOverlayService.ACTION_SHOW
+            putExtra(FloatingOverlayService.EXTRA_PHONE, clean)
+        }
+        context.startService(overlayIntent)
+    }
+
+    private fun showOverlayFromRecentCallLog(context: Context) {
         val hasLogPerm = ContextCompat.checkSelfPermission(
             context, Manifest.permission.READ_CALL_LOG
         ) == PackageManager.PERMISSION_GRANTED
@@ -89,28 +107,8 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
             if (!cursor.moveToFirst()) return
             val rawNumber = cursor.getString(0) ?: return
             val callDate = cursor.getLong(1)
-            if (System.currentTimeMillis() - callDate > 20_000L) return
-
-            val cleanNumber = rawNumber.replace(Regex("[^+0-9]"), "")
-            val existing = AppDatabase.getInstance(context).customerDao().findByPhone(cleanNumber)
-            val noteText = buildString {
-                if (existing?.meetingPlace?.isNotBlank() == true) {
-                    append("يقابلني: ${existing.meetingPlace} | ")
-                }
-                if (existing?.dispositionReason?.isNotBlank() == true) {
-                    append("${existing.dispositionReason} | ")
-                }
-                if (existing?.quickNote?.isNotBlank() == true) {
-                    append(existing.quickNote)
-                }
-            }
-            val overlayIntent = Intent(context, FloatingOverlayService::class.java).apply {
-                action = FloatingOverlayService.ACTION_SHOW
-                putExtra(FloatingOverlayService.EXTRA_PHONE, cleanNumber)
-                putExtra(FloatingOverlayService.EXTRA_NOTE, noteText)
-                putExtra(FloatingOverlayService.EXTRA_URGENT, existing?.isUrgent ?: false)
-            }
-            context.startService(overlayIntent)
+            if (System.currentTimeMillis() - callDate > 25_000L) return
+            launchOverlayImmediate(context, rawNumber)
         }
     }
 
@@ -147,7 +145,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
             if (callType != CallLog.Calls.OUTGOING_TYPE) return
             if (System.currentTimeMillis() - callDate > 120_000L) return
 
-            val cleanNumber = rawNumber.replace(Regex("[^+0-9]"), "")
+            val cleanNumber = AppDatabase.normalizePhone(rawNumber)
             if (cleanNumber.isBlank()) return
 
             val dao = AppDatabase.getInstance(context).customerDao()
@@ -156,84 +154,101 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
 
             if (existing == null) {
                 if (answered) {
-                    dao.insert(
-                        CustomerEntity(
-                            phoneNumber = cleanNumber,
-                            attemptsCount = 1,
-                            maxAttempts = configuredMax,
-                            status = CustomerStatus.WAITING_LOCATION,
-                            quickNote = "رد على المكالمة - بانتظار الموقع",
-                            lastCallTimestamp = callDate,
-                            nextRetryTimestamp = null,
-                            locationPromisedAt = callDate,
-                            updatedAt = System.currentTimeMillis()
-                        )
+                    val inserted = CustomerEntity(
+                        phoneNumber = cleanNumber,
+                        attemptsCount = 1,
+                        maxAttempts = configuredMax,
+                        status = CustomerStatus.WAITING_LOCATION,
+                        quickNote = "رد على المكالمة - بانتظار الموقع",
+                        lastCallTimestamp = callDate,
+                        nextRetryTimestamp = null,
+                        locationPromisedAt = callDate,
+                        updatedAt = System.currentTimeMillis()
                     )
+                    val id = dao.insert(inserted)
+                    AppDatabase.fastMemoryCache[cleanNumber] = inserted.copy(id = id)
                 } else {
                     val reachedMax = 1 >= configuredMax
                     val nextTime = if (reachedMax) null else callDate + delayMs
-                    val newId = dao.insert(
-                        CustomerEntity(
-                            phoneNumber = cleanNumber,
-                            attemptsCount = 1,
-                            maxAttempts = configuredMax,
-                            status = if (reachedMax) CustomerStatus.COMPLETED_3X else CustomerStatus.PENDING_RETRY,
-                            quickNote = "لم يرد (محاولة 1/$configuredMax)",
-                            lastCallTimestamp = callDate,
-                            nextRetryTimestamp = nextTime,
-                            updatedAt = System.currentTimeMillis()
-                        )
+                    val inserted = CustomerEntity(
+                        phoneNumber = cleanNumber,
+                        attemptsCount = 1,
+                        maxAttempts = configuredMax,
+                        status = if (reachedMax) CustomerStatus.COMPLETED_3X else CustomerStatus.PENDING_RETRY,
+                        quickNote = "لم يرد (محاولة 1/$configuredMax)",
+                        lastCallTimestamp = callDate,
+                        nextRetryTimestamp = nextTime,
+                        updatedAt = System.currentTimeMillis()
                     )
+                    val newId = dao.insert(inserted)
+                    AppDatabase.fastMemoryCache[cleanNumber] = inserted.copy(id = newId)
                     nextTime?.let { scheduleRetry(context, newId, it) }
                 }
             } else {
+                // إذا كان العميل مصنفاً داخل منطقة فالتقاط الاتصال يزيد عداد المنطقة ليختفي من قائمة "لم يُتصل به" في المنطقة
+                val updatedAreaCalls = if (existing.areaName.isNotBlank()) {
+                    (existing.areaCallCount + 1).coerceAtMost(3)
+                } else {
+                    existing.areaCallCount
+                }
+
                 if (existing.status == CustomerStatus.VERBAL_CANCEL ||
                     existing.status == CustomerStatus.DELIVERED ||
                     existing.status == CustomerStatus.MEETING
                 ) {
+                    val updated = existing.copy(
+                        areaCallCount = updatedAreaCalls,
+                        lastCallTimestamp = callDate,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    dao.update(updated)
+                    AppDatabase.fastMemoryCache[cleanNumber] = updated
                     return
                 }
 
                 val newAttempts = existing.attemptsCount + 1
                 if (answered) {
-                    dao.update(
-                        existing.copy(
-                            attemptsCount = newAttempts,
-                            maxAttempts = configuredMax,
-                            status = CustomerStatus.WAITING_LOCATION,
-                            quickNote = if (existing.quickNote.isBlank()) "رد - بانتظار الموقع" else existing.quickNote,
-                            lastCallTimestamp = callDate,
-                            nextRetryTimestamp = null,
-                            locationPromisedAt = existing.locationPromisedAt ?: callDate,
-                            updatedAt = System.currentTimeMillis()
-                        )
+                    val updated = existing.copy(
+                        attemptsCount = newAttempts,
+                        maxAttempts = configuredMax,
+                        areaCallCount = updatedAreaCalls,
+                        status = CustomerStatus.WAITING_LOCATION,
+                        quickNote = if (existing.quickNote.isBlank()) "رد - بانتظار الموقع" else existing.quickNote,
+                        lastCallTimestamp = callDate,
+                        nextRetryTimestamp = null,
+                        locationPromisedAt = existing.locationPromisedAt ?: callDate,
+                        updatedAt = System.currentTimeMillis()
                     )
+                    dao.update(updated)
+                    AppDatabase.fastMemoryCache[cleanNumber] = updated
                 } else {
                     if (newAttempts >= configuredMax) {
-                        dao.update(
-                            existing.copy(
-                                attemptsCount = newAttempts,
-                                maxAttempts = configuredMax,
-                                status = CustomerStatus.COMPLETED_3X,
-                                quickNote = "اكتملت $newAttempts/$configuredMax محاولات دون رد",
-                                lastCallTimestamp = callDate,
-                                nextRetryTimestamp = null,
-                                updatedAt = System.currentTimeMillis()
-                            )
+                        val updated = existing.copy(
+                            attemptsCount = newAttempts,
+                            maxAttempts = configuredMax,
+                            areaCallCount = updatedAreaCalls,
+                            status = CustomerStatus.COMPLETED_3X,
+                            quickNote = "اكتملت $newAttempts/$configuredMax محاولات دون رد",
+                            lastCallTimestamp = callDate,
+                            nextRetryTimestamp = null,
+                            updatedAt = System.currentTimeMillis()
                         )
+                        dao.update(updated)
+                        AppDatabase.fastMemoryCache[cleanNumber] = updated
                     } else {
                         val nextTime = callDate + delayMs
-                        dao.update(
-                            existing.copy(
-                                attemptsCount = newAttempts,
-                                maxAttempts = configuredMax,
-                                status = CustomerStatus.PENDING_RETRY,
-                                quickNote = "لم يرد (محاولة $newAttempts/$configuredMax)",
-                                lastCallTimestamp = callDate,
-                                nextRetryTimestamp = nextTime,
-                                updatedAt = System.currentTimeMillis()
-                            )
+                        val updated = existing.copy(
+                            attemptsCount = newAttempts,
+                            maxAttempts = configuredMax,
+                            areaCallCount = updatedAreaCalls,
+                            status = CustomerStatus.PENDING_RETRY,
+                            quickNote = "لم يرد (محاولة $newAttempts/$configuredMax)",
+                            lastCallTimestamp = callDate,
+                            nextRetryTimestamp = nextTime,
+                            updatedAt = System.currentTimeMillis()
                         )
+                        dao.update(updated)
+                        AppDatabase.fastMemoryCache[cleanNumber] = updated
                         scheduleRetry(context, existing.id, nextTime)
                     }
                 }
