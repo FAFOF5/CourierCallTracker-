@@ -7,7 +7,13 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import com.courier.calltracker.data.AppDatabase
+import com.courier.calltracker.data.AppSettingsStore
+import com.courier.calltracker.data.ThemeModeOption
 import com.courier.calltracker.service.ShiftForegroundService
 import com.courier.calltracker.ui.TrackerScreen
 
@@ -40,9 +46,23 @@ class MainActivity : ComponentActivity() {
 
         val focusId = intent?.getLongExtra(EXTRA_FOCUS_CUSTOMER_ID, -1L)?.takeIf { it != -1L }
         val dao = AppDatabase.getInstance(applicationContext).customerDao()
+        val settings = AppSettingsStore(applicationContext)
 
         setContent {
-            TrackerScreen(dao = dao, focusedCustomerId = focusId)
+            val isDark = when (settings.themeMode) {
+                ThemeModeOption.DARK -> true
+                ThemeModeOption.LIGHT -> false
+                ThemeModeOption.SYSTEM -> isSystemInDarkTheme()
+            }
+            MaterialTheme(
+                colorScheme = if (isDark) darkColorScheme() else lightColorScheme()
+            ) {
+                TrackerScreen(
+                    dao = dao,
+                    settings = settings,
+                    focusedCustomerId = focusId
+                )
+            }
         }
     }
 
@@ -62,3 +82,4 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_FOCUS_CUSTOMER_ID = "extra_focus_customer_id"
     }
 }
+
