@@ -17,11 +17,12 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import com.courier.calltracker.MainActivity
+import com.courier.calltracker.data.AppSettingsStore
 
 class ShiftForegroundService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
-    private var twentySecRunnable: Runnable? = null
+    private var ringAlertRunnable: Runnable? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -29,29 +30,30 @@ class ShiftForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(NOTIFICATION_ID, buildPersistentNotification())
         when (intent?.action) {
-            ACTION_START_20S_TIMER -> startTwentySecondAlert()
-            ACTION_STOP_20S_TIMER -> cancelTwentySecondAlert()
-            else -> startForeground(NOTIFICATION_ID, buildPersistentNotification())
+            ACTION_START_RING_TIMER -> startRingAlert()
+            ACTION_STOP_RING_TIMER -> cancelRingAlert()
         }
         return START_STICKY
     }
 
-    private fun startTwentySecondAlert() {
-        cancelTwentySecondAlert()
+    private fun startRingAlert() {
+        cancelRingAlert()
+        val delayMs = AppSettingsStore(applicationContext).ringAlertSeconds * 1000L
         val runnable = Runnable {
-            triggerTwentySecondCue()
+            triggerCue()
         }
-        twentySecRunnable = runnable
-        handler.postDelayed(runnable, 20_000L)
+        ringAlertRunnable = runnable
+        handler.postDelayed(runnable, delayMs)
     }
 
-    private fun cancelTwentySecondAlert() {
-        twentySecRunnable?.let { handler.removeCallbacks(it) }
-        twentySecRunnable = null
+    private fun cancelRingAlert() {
+        ringAlertRunnable?.let { handler.removeCallbacks(it) }
+        ringAlertRunnable = null
     }
 
-    private fun triggerTwentySecondCue() {
+    private fun triggerCue() {
         try {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
             val ringtone = RingtoneManager.getRingtone(applicationContext, uri)
@@ -88,7 +90,7 @@ class ShiftForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("متابع المندوب نشط")
-            .setContentText("مراقبة المكالمات وجدولة الساعتين مفعلة")
+            .setContentText("مراقبة المكالمات والجدولة مفعلة")
             .setSmallIcon(android.R.drawable.ic_menu_call)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
@@ -110,14 +112,14 @@ class ShiftForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        cancelTwentySecondAlert()
+        cancelRingAlert()
         super.onDestroy()
     }
 
     companion object {
         const val CHANNEL_ID = "courier_shift_channel"
         const val NOTIFICATION_ID = 1001
-        const val ACTION_START_20S_TIMER = "com.courier.calltracker.START_20S"
-        const val ACTION_STOP_20S_TIMER = "com.courier.calltracker.STOP_20S"
+        const val ACTION_START_RING_TIMER = "com.courier.calltracker.START_RING_TIMER"
+        const val ACTION_STOP_RING_TIMER = "com.courier.calltracker.STOP_RING_TIMER"
     }
 }
