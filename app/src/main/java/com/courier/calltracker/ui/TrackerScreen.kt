@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -52,12 +53,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.courier.calltracker.data.AppDatabase
 import com.courier.calltracker.data.AppSettingsStore
 import com.courier.calltracker.data.CustomerDao
 import com.courier.calltracker.data.CustomerEntity
 import com.courier.calltracker.data.CustomerStatus
+import com.courier.calltracker.data.OverlaySizeMode
 import com.courier.calltracker.data.ThemeModeOption
-import com.courier.calltracker.data.WhatsAppScenario
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.URLEncoder
@@ -66,6 +68,7 @@ import java.util.Date
 import java.util.Locale
 
 private enum class MainSection(val title: String) {
+    AREAS("المناطق"),
     ATTEMPTS("محاولات لم يرد"),
     WAITING_LOCATION("بانتظار الموقع"),
     MEETING("مقابلة"),
@@ -85,64 +88,84 @@ fun TrackerScreen(
     val scope = rememberCoroutineScope()
     val allCustomers by dao.observeAll().collectAsState(initial = emptyList())
 
+    // تحديث كاش الذاكرة باستمرار لسرعة النافذة العائمة
+    LaunchedEffect(allCustomers) {
+        AppDatabase.fastMemoryCache.clear()
+        allCustomers.forEach { AppDatabase.fastMemoryCache[it.phoneNumber] = it }
+    }
+
     var selectedSection by remember { mutableStateOf(MainSection.ATTEMPTS) }
-    var selectedAttemptSubTab by remember { mutableStateOf(1) }
+    var selectedAttemptSubTab by remember { mutableStateOf(0) } // 0 = جدد لم يتصل بهم، 1..N = محاولات
+    var selectedAreaIndex by remember { mutableStateOf(0) }
+    var selectedAreaCallSubTab by remember { mutableStateOf(0) } // 0 = لم يتصل به، 1، 2، 3
+    var urgentOnlyFilter by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showAddBulkDialog by remember { mutableStateOf(false) }
     var showSummaryDialog by remember { mutableStateOf(false) }
+    var showConfirmResetDialog by remember { mutableStateOf(false) }
     var noteTarget by remember { mutableStateOf<CustomerEntity?>(null) }
     var meetingTarget by remember { mutableStateOf<CustomerEntity?>(null) }
     var whatsappTarget by remember { mutableStateOf<CustomerEntity?>(null) }
+    var areaAssignTarget by remember { mutableStateOf<CustomerEntity?>(null) }
 
-    // وضع الاتصال المتتابع (واحد تلو الآخر)
+    // وضع الاتصال المتتابع
     var sequentialActive by remember { mutableStateOf(false) }
     var sequentialQueueIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var sequentialIndex by remember { mutableStateOf(0) }
-    var waitingForCallEnd by remember { mutableStateOf(false) }
+    var baselineTimestamp by remember { mutableStateOf(0L) }
 
-    val attemptCustomers = allCustomers
-        .filter { it.status == CustomerStatus.PENDING_RETRY }
-        .sortedWith(compareByDescending<CustomerEntity> { it.isUrgent }.thenByDescending { it.updatedAt })
+    val activeAreaName = settings.areas.getOrNull(selectedAreaIndex.coerceIn(0, (settings.areas.size - 1).coerceAtLeast(0))) ?: ""
+    val attemptCustomers = allCustomers.filter { it.status == CustomerStatus.PENDING_RETRY }
 
-    val currentTabCustomers = when (selectedSection) {
-        MainSection.ATTEMPTS -> attemptCustomers.filter { it.attemptsCount == selectedAttemptSubTab.coerceAtLeast(1) }
+    val baseSectionList = when (selectedSection) {
+        MainSection.AREAS -> {
+            allCustomers.filter { it.areaName == activeAreaName && it.areaCallCount == selectedAreaCallSubTab }
+        }
+        MainSection.ATTEMPTS -> {
+            attemptCustomers.filter { it.attemptsCount == selectedAttemptSubTab }
+        }
         MainSection.WAITING_LOCATION -> allCustomers.filter { it.status == CustomerStatus.WAITING_LOCATION }
         MainSection.MEETING -> allCustomers.filter { it.status == CustomerStatus.MEETING }
         MainSection.VERBAL_CANCEL -> allCustomers.filter { it.status == CustomerStatus.VERBAL_CANCEL }
         MainSection.COMPLETED -> allCustomers.filter { it.status == CustomerStatus.COMPLETED_3X }
         MainSection.DELIVERED -> allCustomers.filter { it.status == CustomerStatus.DELIVERED }
-    }.sortedWith(compareByDescending<CustomerEntity> { it.isUrgent }.thenByDescending { it.updatedAt })
+    }
+
+    val currentTabCustomers = baseSectionList
+        .filter { !urgentOnlyFilter || it.isUrgent }
         .filter { item ->
-            val qMatch = searchQuery.isBlank() || item.phoneNumber.contains(searchQuery.trim())
+            val q = searchQuery.trim()
+            val qMatch = q.isBlank() ||
+                item.phoneNumber.contains(q) ||
+                item.quickNote.contains(q, ignoreCase = true) ||
+                item.areaName.contains(q, ignoreCase = true) ||
+                item.meetingPlace.contains(q, ignoreCase = true) ||
+                item.dispositionReason.contains(q, ignoreCase = true) ||
+                (q.contains("مستعجل") && item.isUrgent)
             val fMatch = focusedCustomerId == null || item.id == focusedCustomerId || selectedSection != MainSection.ATTEMPTS
             qMatch && fMatch
         }
+        .sortedWith(compareByDescending<CustomerEntity> { it.isUrgent }.thenByDescending { it.updatedAt })
 
-    // متابعة الانتقال التلقائي للرقم التالي عند تفعيل الاتصال المتتابع
-    LaunchedEffect(sequentialActive, sequentialIndex, waitingForCallEnd, allCustomers) {
-        if (!sequentialActive || !waitingForCallEnd) return@LaunchedEffect
+    // مراقبة الاتصال المتتابع بناءً على تغير updatedAt بعد انتهاء المكالمة
+    LaunchedEffect(sequentialActive, sequentialIndex, baselineTimestamp, allCustomers) {
+        if (!sequentialActive) return@LaunchedEffect
         val currentId = sequentialQueueIds.getOrNull(sequentialIndex) ?: run {
             sequentialActive = false
-            waitingForCallEnd = false
             return@LaunchedEffect
         }
-        val updatedCustomer = allCustomers.find { it.id == currentId }
-        // إذا تغيرت الحالة أو زاد عدد المحاولات فهذا يعني أن المكالمة انتهت
-        if (updatedCustomer != null &&
-            (updatedCustomer.status != CustomerStatus.PENDING_RETRY || updatedCustomer.attemptsCount > 0)
-        ) {
+        val currentObj = allCustomers.find { it.id == currentId }
+        if (currentObj != null && currentObj.updatedAt > baselineTimestamp) {
             delay(2000L)
-            waitingForCallEnd = false
             val nextIdx = sequentialIndex + 1
             val nextId = sequentialQueueIds.getOrNull(nextIdx)
-            if (nextId != null) {
+            val nextObj = allCustomers.find { it.id == nextId }
+            if (nextObj != null) {
                 sequentialIndex = nextIdx
-                allCustomers.find { it.id == nextId }?.let { nextCust ->
-                    waitingForCallEnd = true
-                    dialNumber(context, nextCust.phoneNumber)
-                }
+                baselineTimestamp = System.currentTimeMillis()
+                dialNumber(context, nextObj.phoneNumber)
             } else {
                 sequentialActive = false
                 Toast.makeText(context, "انتهت قائمة الاتصال المتتابع", Toast.LENGTH_SHORT).show()
@@ -160,15 +183,9 @@ fun TrackerScreen(
                     )
                 },
                 actions = {
-                    TextButton(onClick = { showAddBulkDialog = true }) {
-                        Text("+ أرقام")
-                    }
-                    TextButton(onClick = { showSummaryDialog = true }) {
-                        Text("ملخص")
-                    }
-                    TextButton(onClick = { showSettingsDialog = true }) {
-                        Text("الإعدادات")
-                    }
+                    TextButton(onClick = { showAddBulkDialog = true }) { Text("+ أرقام") }
+                    TextButton(onClick = { showSummaryDialog = true }) { Text("ملخص") }
+                    TextButton(onClick = { showSettingsDialog = true }) { Text("الإعدادات") }
                 }
             )
         }
@@ -202,25 +219,20 @@ fun TrackerScreen(
                                 onClick = {
                                     val nextIdx = sequentialIndex + 1
                                     val nextId = sequentialQueueIds.getOrNull(nextIdx)
-                                    if (nextId != null) {
+                                    val nextObj = allCustomers.find { it.id == nextId }
+                                    if (nextObj != null) {
                                         sequentialIndex = nextIdx
-                                        allCustomers.find { it.id == nextId }?.let {
-                                            waitingForCallEnd = true
-                                            dialNumber(context, it.phoneNumber)
-                                        }
+                                        baselineTimestamp = System.currentTimeMillis()
+                                        dialNumber(context, nextObj.phoneNumber)
                                     } else {
                                         sequentialActive = false
-                                        waitingForCallEnd = false
                                     }
                                 }
                             ) {
                                 Text("تخطي")
                             }
                             Button(
-                                onClick = {
-                                    sequentialActive = false
-                                    waitingForCallEnd = false
-                                },
+                                onClick = { sequentialActive = false },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828))
                             ) {
                                 Text("إيقاف")
@@ -236,7 +248,7 @@ fun TrackerScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 4.dp),
-                placeholder = { Text("بحث برقم العميل أو ملاحظة...") },
+                placeholder = { Text("بحث بالرقم، المنطقة، الملاحظة، أو مستعجل...") },
                 singleLine = true
             )
 
@@ -246,6 +258,7 @@ fun TrackerScreen(
             ) {
                 MainSection.entries.forEach { section ->
                     val count = when (section) {
+                        MainSection.AREAS -> allCustomers.count { it.areaName.isNotBlank() }
                         MainSection.ATTEMPTS -> attemptCustomers.size
                         MainSection.WAITING_LOCATION -> allCustomers.count { it.status == CustomerStatus.WAITING_LOCATION }
                         MainSection.MEETING -> allCustomers.count { it.status == CustomerStatus.MEETING }
@@ -261,51 +274,104 @@ fun TrackerScreen(
                 }
             }
 
-            // التبويبات الفرعية للمحاولات (محاولة 1، محاولة 2، محاولة 3...) حسب عدد المحاولات المحدد
+            // التبويبات الفرعية لقسم المناطق
+            if (selectedSection == MainSection.AREAS) {
+                if (settings.areas.isEmpty()) {
+                    Text(
+                        text = "لا توجد مناطق مضافة. أضف مناطقك من الإعدادات.",
+                        modifier = Modifier.padding(12.dp)
+                    )
+                } else {
+                    ScrollableTabRow(
+                        selectedTabIndex = selectedAreaIndex.coerceIn(0, settings.areas.size - 1)
+                    ) {
+                        settings.areas.forEachIndexed { idx, area ->
+                            val areaTotal = allCustomers.count { it.areaName == area }
+                            Tab(
+                                selected = selectedAreaIndex == idx,
+                                onClick = {
+                                    selectedAreaIndex = idx
+                                    selectedAreaCallSubTab = 0
+                                },
+                                text = { Text("$area ($areaTotal)") }
+                            )
+                        }
+                    }
+
+                    // تبويبات فرعية داخل المنطقة المختارة حسب عدد اتصالات المنطقة (0 = لم يتصل به، 1، 2، 3)
+                    val areaSubTitles = listOf("لم يُتصل به", "تم الاتصال 1", "تم الاتصال 2", "تم الاتصال 3")
+                    ScrollableTabRow(selectedTabIndex = selectedAreaCallSubTab) {
+                        areaSubTitles.forEachIndexed { callIdx, label ->
+                            val subCount = allCustomers.count { it.areaName == activeAreaName && it.areaCallCount == callIdx }
+                            Tab(
+                                selected = selectedAreaCallSubTab == callIdx,
+                                onClick = { selectedAreaCallSubTab = callIdx },
+                                text = { Text("$label ($subCount)") }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // التبويبات الفرعية للمحاولات (0 = قائمة الانتظار الأولية، 1..maxAttempts = المحاولات)
             if (selectedSection == MainSection.ATTEMPTS) {
                 val maxAtt = settings.maxAttempts
                 ScrollableTabRow(
-                    selectedTabIndex = (selectedAttemptSubTab - 1).coerceIn(0, (maxAtt - 1).coerceAtLeast(0))
+                    selectedTabIndex = selectedAttemptSubTab.coerceIn(0, maxAtt)
                 ) {
-                    (1..maxAtt).forEach { attemptNum ->
+                    (0..maxAtt).forEach { attemptNum ->
                         val subCount = attemptCustomers.count { it.attemptsCount == attemptNum }
+                        val title = if (attemptNum == 0) "جديد (0)" else "محاولة $attemptNum"
                         Tab(
                             selected = selectedAttemptSubTab == attemptNum,
                             onClick = { selectedAttemptSubTab = attemptNum },
-                            text = { Text("محاولة $attemptNum ($subCount)") }
+                            text = { Text("$title ($subCount)") }
                         )
                     }
                 }
+            }
 
+            // شريط الفلتر والاتصال المتتابع لأي قسم
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "المتاحون في محاولة $selectedAttemptSubTab: ${currentTabCustomers.size}",
-                        style = MaterialTheme.typography.bodyMedium
+                        text = "العدد: ${currentTabCustomers.size}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold
                     )
-                    Button(
-                        onClick = {
-                            val queue = currentTabCustomers.map { it.id }
-                            if (queue.isNotEmpty()) {
-                                sequentialQueueIds = queue
-                                sequentialIndex = 0
-                                sequentialActive = true
-                                waitingForCallEnd = true
-                                currentTabCustomers.firstOrNull()?.let {
-                                    dialNumber(context, it.phoneNumber)
-                                }
-                            } else {
-                                Toast.makeText(context, "لا يوجد أرقام في هذا التبويب", Toast.LENGTH_SHORT).show()
+                    FilterChip(
+                        selected = urgentOnlyFilter,
+                        onClick = { urgentOnlyFilter = !urgentOnlyFilter },
+                        label = { Text("مستعجل ⭐") }
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        val queue = currentTabCustomers.map { it.id }
+                        if (queue.isNotEmpty()) {
+                            sequentialQueueIds = queue
+                            sequentialIndex = 0
+                            sequentialActive = true
+                            baselineTimestamp = System.currentTimeMillis()
+                            currentTabCustomers.firstOrNull()?.let {
+                                dialNumber(context, it.phoneNumber)
                             }
+                        } else {
+                            Toast.makeText(context, "لا يوجد أرقام في هذه القائمة", Toast.LENGTH_SHORT).show()
                         }
-                    ) {
-                        Text("اتصال متتابع ▶")
                     }
+                ) {
+                    Text("اتصال متتابع ▶")
                 }
             }
 
@@ -318,7 +384,22 @@ fun TrackerScreen(
                     CustomerItemCard(
                         customer = customer,
                         maxAttempts = settings.maxAttempts,
-                        onCall = { dialNumber(context, customer.phoneNumber) },
+                        onCall = {
+                            // إذا كنا في تبويب المناطق، نزيد عداد اتصالات المنطقة فوراً ليختفي الرقم من قائمة "لم يُتصل به"
+                            if (selectedSection == MainSection.AREAS && customer.areaName.isNotBlank()) {
+                                val nextAreaCount = (customer.areaCallCount + 1).coerceAtMost(3)
+                                scope.launch {
+                                    dao.update(
+                                        customer.copy(
+                                            areaCallCount = nextAreaCount,
+                                            lastCallTimestamp = System.currentTimeMillis(),
+                                            updatedAt = System.currentTimeMillis()
+                                        )
+                                    )
+                                }
+                            }
+                            dialNumber(context, customer.phoneNumber)
+                        },
                         onWhatsAppClick = { whatsappTarget = customer },
                         onToggleUrgent = {
                             scope.launch {
@@ -330,6 +411,7 @@ fun TrackerScreen(
                                 )
                             }
                         },
+                        onAreaClick = { areaAssignTarget = customer },
                         onMeetingClick = { meetingTarget = customer },
                         onNoteClick = { noteTarget = customer },
                         onVerbalCancel = {
@@ -350,7 +432,7 @@ fun TrackerScreen(
                                 dao.update(
                                     customer.copy(
                                         status = CustomerStatus.WAITING_LOCATION,
-                                        quickNote = "بيرسل الموقع",
+                                        quickNote = if (customer.quickNote.isBlank()) "بيرسل الموقع" else customer.quickNote,
                                         locationPromisedAt = now,
                                         nextRetryTimestamp = null,
                                         updatedAt = now
@@ -375,7 +457,7 @@ fun TrackerScreen(
         }
     }
 
-    // نافذة إضافة رقم أو عدة أرقام دفعة واحدة
+    // نافذة إضافة أرقام دفعة واحدة
     if (showAddBulkDialog) {
         var rawText by remember { mutableStateOf("") }
         AlertDialog(
@@ -385,14 +467,16 @@ fun TrackerScreen(
                 OutlinedTextField(
                     value = rawText,
                     onValueChange = { rawText = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("الصق أرقام العملاء هنا (يفصل بينها تلقائياً)...") }
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp),
+                    placeholder = { Text("الصق أرقام العملاء هنا...") }
                 )
             },
             confirmButton = {
                 Button(onClick = {
                     val tokens = rawText.split(Regex("[^+0-9]+"))
-                        .map { it.trim() }
+                        .map { AppDatabase.normalizePhone(it.trim()) }
                         .filter { it.length >= 7 }
                         .distinct()
 
@@ -405,7 +489,7 @@ fun TrackerScreen(
                                         attemptsCount = 0,
                                         maxAttempts = settings.maxAttempts,
                                         status = CustomerStatus.PENDING_RETRY,
-                                        quickNote = "جاهز للاتصال (محاولة 0/${settings.maxAttempts})"
+                                        quickNote = "جاهز للاتصال"
                                     )
                                 )
                             }
@@ -422,38 +506,100 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة "يقابلني" مع المكان
-    meetingTarget?.let { target ->
-        var place by remember(target.id) { mutableStateOf(target.meetingPlace) }
-        val quickPlaces = listOf("الدغارير", "حكمي", "أبو حجر", "صامطة")
+    // نافذة تعيين المنطقة للعميل
+    areaAssignTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { meetingTarget = null },
-            title = { Text("حالة مقابلة: ${target.phoneNumber}") },
+            onDismissRequest = { areaAssignTarget = null },
+            title = { Text("تعيين منطقة: ${target.phoneNumber}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        quickPlaces.take(2).forEach { p ->
+                    settings.areas.forEach { area ->
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    dao.update(
+                                        target.copy(
+                                            areaName = area,
+                                            areaCallCount = 0,
+                                            updatedAt = System.currentTimeMillis()
+                                        )
+                                    )
+                                }
+                                areaAssignTarget = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (target.areaName == area) "✓ $area" else area)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { areaAssignTarget = null }) { Text("إغلاق") }
+            }
+        )
+    }
+
+    // نافذة "يقابلني" مع إمكانية إضافة أو حذف أماكن
+    meetingTarget?.let { target ->
+        var place by remember(target.id) { mutableStateOf(target.meetingPlace) }
+        var newPlaceText by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { meetingTarget = null },
+            title = { Text("مقابلة: ${target.phoneNumber}") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    settings.meetingPlaces.forEach { p ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             FilterChip(
                                 selected = place == p,
                                 onClick = { place = p },
                                 label = { Text(p) }
                             )
+                            TextButton(onClick = {
+                                settings.updateMeetingPlaces(settings.meetingPlaces - p)
+                            }) {
+                                Text("حذف", color = Color(0xFFEF4444))
+                            }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        quickPlaces.drop(2).forEach { p ->
-                            FilterChip(
-                                selected = place == p,
-                                onClick = { place = p },
-                                label = { Text(p) }
-                            )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newPlaceText,
+                            onValueChange = { newPlaceText = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("أضف مكاناً جديداً...") },
+                            singleLine = true
+                        )
+                        Button(onClick = {
+                            if (newPlaceText.isNotBlank()) {
+                                settings.updateMeetingPlaces(settings.meetingPlaces + newPlaceText.trim())
+                                place = newPlaceText.trim()
+                                newPlaceText = ""
+                            }
+                        }) {
+                            Text("+")
                         }
                     }
+
                     OutlinedTextField(
                         value = place,
                         onValueChange = { place = it },
                         modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("اكتب مكان المقابلة (مثلاً: يقابلني الدغارير)...") }
+                        placeholder = { Text("اكتب مكان المقابلة...") }
                     )
                 }
             },
@@ -473,7 +619,7 @@ fun TrackerScreen(
                     }
                     meetingTarget = null
                 }) {
-                    Text("تثبيت في مقابلة")
+                    Text("حفظ في مقابلة")
                 }
             },
             dismissButton = {
@@ -482,41 +628,52 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة الملاحظات السريعة وأسباب عدم الرد
+    // نافذة الملاحظات المكبرة وأسباب عدم الرد
     noteTarget?.let { target ->
         var note by remember(target.id) { mutableStateOf(target.quickNote) }
         var reason by remember(target.id) { mutableStateOf(target.dispositionReason) }
-        val reasons = listOf("مشغول", "مغلق", "خارج التغطية", "رقم خطأ")
 
         AlertDialog(
             onDismissRequest = { noteTarget = null },
             title = { Text("ملاحظة وحالة: ${target.phoneNumber}") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("سبب عدم الرد / الوسم السريع:", style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        reasons.take(2).forEach { r ->
-                            FilterChip(
-                                selected = reason == r,
-                                onClick = { reason = if (reason == r) "" else r },
-                                label = { Text(r) }
-                            )
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("سبب عدم الرد:", fontWeight = FontWeight.Bold)
+                    settings.dispositionReasons.chunked(2).forEach { rowItems ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            rowItems.forEach { r ->
+                                FilterChip(
+                                    selected = reason == r,
+                                    onClick = { reason = if (reason == r) "" else r },
+                                    label = { Text(r) }
+                                )
+                            }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        reasons.drop(2).forEach { r ->
-                            FilterChip(
-                                selected = reason == r,
-                                onClick = { reason = if (reason == r) "" else r },
-                                label = { Text(r) }
-                            )
+
+                    Text("اختصارات سريعة:", fontWeight = FontWeight.Bold)
+                    settings.quickNotePresets.chunked(2).forEach { rowPresets ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            rowPresets.forEach { preset ->
+                                OutlinedButton(onClick = {
+                                    note = if (note.isBlank()) preset else "$note | $preset"
+                                }) {
+                                    Text(preset)
+                                }
+                            }
                         }
                     }
+
                     OutlinedTextField(
                         value = note,
                         onValueChange = { note = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("ملاحظة سريعة (كنسل / بيرسل الموقع / سعر / ملاحظة)...") }
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp),
+                        placeholder = { Text("اكتب ملاحظتك الكاملة هنا...") }
                     )
                 }
             },
@@ -549,7 +706,7 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة اختيار سيناريو الواتساب (من السيناريوهات 1 إلى 6)
+    // نافذة اختيار سيناريو الواتساب (1 إلى 6)
     whatsappTarget?.let { target ->
         val activeScenarios = settings.scenarios.filter { it.message.isNotBlank() }
         AlertDialog(
@@ -580,7 +737,7 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة ملخص اليوم وتصفير القائمة
+    // نافذة ملخص اليوم
     if (showSummaryDialog) {
         val summaryText = buildString {
             appendLine("ملخص الوردية:")
@@ -602,32 +759,79 @@ fun TrackerScreen(
                     Toast.makeText(context, "تم نسخ الملخص", Toast.LENGTH_SHORT).show()
                     showSummaryDialog = false
                 }) {
-                    Text("نسخ")
+                    Text("نسخ الملخص")
                 }
             },
             dismissButton = {
                 TextButton(onClick = {
-                    scope.launch { dao.clearAll() }
                     showSummaryDialog = false
+                    showConfirmResetDialog = true
                 }) {
-                    Text("تصفير اليوم", color = Color(0xFFC62828))
+                    Text("تصفير اليوم", color = Color(0xFFEF4444))
                 }
             }
         )
     }
 
-    // شاشة الإعدادات الكاملة (المحاولات، مدة الانتظار، مؤقت الرنين، الوضع الليلي/النهاري، اللائحة العائمة، وسيناريوهات الواتساب 1-6)
+    // نافذة تأكيد التصفير الإجباري بكتابة كلمة Yes
+    if (showConfirmResetDialog) {
+        var confirmInput by remember { mutableStateOf("") }
+        val isYesTyped = confirmInput.trim() == "Yes"
+
+        AlertDialog(
+            onDismissRequest = { showConfirmResetDialog = false },
+            title = { Text("تأكيد مسح جميع بيانات اليوم") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("تحذير: سيتم مسح جميع الأرقام والملاحظات نهائياً. اكتب كلمة Yes بالضبط لتفعيل زر التصفير:")
+                    OutlinedTextField(
+                        value = confirmInput,
+                        onValueChange = { confirmInput = it },
+                        placeholder = { Text("اكتب Yes هنا") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = isYesTyped,
+                    onClick = {
+                        scope.launch {
+                            dao.clearAll()
+                            AppDatabase.fastMemoryCache.clear()
+                        }
+                        showConfirmResetDialog = false
+                        Toast.makeText(context, "تم تصفير بيانات اليوم", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828))
+                ) {
+                    Text("تأكيد التصفير")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmResetDialog = false }) { Text("إلغاء") }
+            }
+        )
+    }
+
+    // شاشة الإعدادات الكاملة
     if (showSettingsDialog) {
         var attemptsInput by remember { mutableStateOf(settings.maxAttempts.toString()) }
         var delayMinutesInput by remember { mutableStateOf(settings.retryDelayMinutes.toString()) }
         var ringSecInput by remember { mutableStateOf(settings.ringAlertSeconds.toString()) }
         var themeChoice by remember { mutableStateOf(settings.themeMode) }
         var overlayChoice by remember { mutableStateOf(settings.floatingOverlayEnabled) }
+        var overlaySizeChoice by remember { mutableStateOf(settings.overlaySizeMode) }
+        var unknownLabelInput by remember { mutableStateOf(settings.unknownNumberLabel) }
+        var areasInput by remember { mutableStateOf(settings.areas.joinToString("\n")) }
+        var meetingPlacesInput by remember { mutableStateOf(settings.meetingPlaces.joinToString("\n")) }
+        var presetsInput by remember { mutableStateOf(settings.quickNotePresets.joinToString("\n")) }
+        var reasonsInput by remember { mutableStateOf(settings.dispositionReasons.joinToString("\n")) }
         var draftScenarios by remember { mutableStateOf(settings.scenarios) }
 
         AlertDialog(
             onDismissRequest = { showSettingsDialog = false },
-            title = { Text("الإعدادات الكاملة") },
+            title = { Text("الإعدادات والتخصيص الشامل") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -666,7 +870,7 @@ fun TrackerScreen(
                     OutlinedTextField(
                         value = ringSecInput,
                         onValueChange = { ringSecInput = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("مدة انتظار الرنين قبل التنبيه (بالثواني)") },
+                        label = { Text("مؤقت الرنين قبل التنبيه (بالثواني)") },
                         singleLine = true
                     )
 
@@ -675,7 +879,7 @@ fun TrackerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("اللائحة العائمة أثناء المكالمة")
+                        Text("النافذة العائمة الفورية")
                         Switch(checked = overlayChoice, onCheckedChange = { checked ->
                             overlayChoice = checked
                             if (checked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
@@ -688,6 +892,49 @@ fun TrackerScreen(
                             }
                         })
                     }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = overlaySizeChoice == OverlaySizeMode.LARGE,
+                            onClick = { overlaySizeChoice = OverlaySizeMode.LARGE },
+                            label = { Text("نافذة كبيرة") }
+                        )
+                        FilterChip(
+                            selected = overlaySizeChoice == OverlaySizeMode.COMPACT,
+                            onClick = { overlaySizeChoice = OverlaySizeMode.COMPACT },
+                            label = { Text("نافذة مدمجة") }
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = unknownLabelInput,
+                        onValueChange = { unknownLabelInput = it },
+                        label = { Text("عبارة الرقم الجديد غير المسجل") }
+                    )
+
+                    OutlinedTextField(
+                        value = areasInput,
+                        onValueChange = { areasInput = it },
+                        label = { Text("المناطق اليدوية (كل منطقة في سطر)") }
+                    )
+
+                    OutlinedTextField(
+                        value = meetingPlacesInput,
+                        onValueChange = { meetingPlacesInput = it },
+                        label = { Text("أماكن المقابلة السريعة (كل مكان في سطر)") }
+                    )
+
+                    OutlinedTextField(
+                        value = presetsInput,
+                        onValueChange = { presetsInput = it },
+                        label = { Text("اختصارات الملاحظات السريعة (كل اختصار في سطر)") }
+                    )
+
+                    OutlinedTextField(
+                        value = reasonsInput,
+                        onValueChange = { reasonsInput = it },
+                        label = { Text("أسباب عدم الرد (كل سبب في سطر)") }
+                    )
 
                     Text("سيناريوهات الواتساب (1 إلى 6):", fontWeight = FontWeight.Bold)
                     draftScenarios.forEachIndexed { idx, sc ->
@@ -731,10 +978,16 @@ fun TrackerScreen(
                         newRetryDelayMinutes = parsedDelay,
                         newRingAlertSeconds = parsedRing,
                         newThemeMode = themeChoice,
-                        newOverlayEnabled = overlayChoice
+                        newOverlayEnabled = overlayChoice,
+                        newOverlaySizeMode = overlaySizeChoice,
+                        newUnknownLabel = unknownLabelInput
                     )
+                    settings.updateAreas(areasInput.lines())
+                    settings.updateMeetingPlaces(meetingPlacesInput.lines())
+                    settings.updateQuickNotePresets(presetsInput.lines())
+                    settings.updateDispositionReasons(reasonsInput.lines())
                     settings.saveScenarios(draftScenarios)
-                    selectedAttemptSubTab = 1
+                    selectedAttemptSubTab = 0
                     showSettingsDialog = false
                     Toast.makeText(context, "تم حفظ الإعدادات", Toast.LENGTH_SHORT).show()
                 }) {
@@ -755,20 +1008,38 @@ private fun CustomerItemCard(
     onCall: () -> Unit,
     onWhatsAppClick: () -> Unit,
     onToggleUrgent: () -> Unit,
+    onAreaClick: () -> Unit,
     onMeetingClick: () -> Unit,
     onNoteClick: () -> Unit,
     onVerbalCancel: () -> Unit,
     onWaitingLocation: () -> Unit,
     onDelivered: () -> Unit
 ) {
-    val bgColor = when {
-        customer.isUrgent -> Color(0xFFFFCDD2)
-        customer.status == CustomerStatus.MEETING -> Color(0xFFE0F2F1)
-        customer.status == CustomerStatus.VERBAL_CANCEL -> Color(0xFFFFEBEE)
-        customer.status == CustomerStatus.WAITING_LOCATION -> Color(0xFFFFF8E1)
-        customer.status == CustomerStatus.DELIVERED -> Color(0xFFE8F5E9)
-        else -> MaterialTheme.colorScheme.surfaceVariant
+    val isDark = isSystemInDarkTheme()
+
+    // ألوان عالية التباين في الوضع الليلي والنهاري
+    val bgColor = if (isDark) {
+        when {
+            customer.isUrgent -> Color(0xFF4C1D24)
+            customer.status == CustomerStatus.MEETING -> Color(0xFF133B3A)
+            customer.status == CustomerStatus.VERBAL_CANCEL -> Color(0xFF3F1D24)
+            customer.status == CustomerStatus.WAITING_LOCATION -> Color(0xFF3E3117)
+            customer.status == CustomerStatus.DELIVERED -> Color(0xFF163826)
+            else -> Color(0xFF1E293B)
+        }
+    } else {
+        when {
+            customer.isUrgent -> Color(0xFFFFCDD2)
+            customer.status == CustomerStatus.MEETING -> Color(0xFFE0F2F1)
+            customer.status == CustomerStatus.VERBAL_CANCEL -> Color(0xFFFFEBEE)
+            customer.status == CustomerStatus.WAITING_LOCATION -> Color(0xFFFFF8E1)
+            customer.status == CustomerStatus.DELIVERED -> Color(0xFFE8F5E9)
+            else -> Color(0xFFF1F5F9)
+        }
     }
+
+    val primaryTextColor = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+    val secondaryTextColor = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -782,19 +1053,31 @@ private fun CustomerItemCard(
                 Text(
                     text = if (customer.isUrgent) "⭐ ${customer.phoneNumber}" else customer.phoneNumber,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    color = primaryTextColor
                 )
                 Text(
                     text = "محاولة ${customer.attemptsCount}/$maxAttempts",
                     style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    color = primaryTextColor
+                )
+            }
+
+            if (customer.areaName.isNotBlank()) {
+                Text(
+                    text = "المنطقة: ${customer.areaName} (اتصالات المنطقة: ${customer.areaCallCount})",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isDark) Color(0xFF7DD3FC) else Color(0xFF0369A1)
                 )
             }
 
             customer.lastCallTimestamp?.let { ts ->
                 Text(
                     text = "آخر اتصال: ${formatTime(ts)}",
-                    style = MaterialTheme.typography.bodySmall
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryTextColor
                 )
             }
 
@@ -802,7 +1085,8 @@ private fun CustomerItemCard(
                 Text(
                     text = "السبب: ${customer.dispositionReason}",
                     style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    color = primaryTextColor
                 )
             }
 
@@ -810,14 +1094,16 @@ private fun CustomerItemCard(
                 Text(
                     text = "مكان المقابلة: ${customer.meetingPlace}",
                     style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    color = primaryTextColor
                 )
             }
 
             if (customer.quickNote.isNotBlank()) {
                 Text(
                     text = "ملاحظة: ${customer.quickNote}",
-                    style = MaterialTheme.typography.bodySmall
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryTextColor
                 )
             }
 
@@ -829,21 +1115,28 @@ private fun CustomerItemCard(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 ) {
-                    Text(if (customer.isUrgent) "إلغاء عاجل" else "مستعجل", maxLines = 1)
+                    Text(if (customer.isUrgent) "إلغاء عاجل" else "مستعجل", maxLines = 1, color = primaryTextColor)
+                }
+                OutlinedButton(
+                    onClick = onAreaClick,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+                ) {
+                    Text("منطقة", maxLines = 1, color = primaryTextColor)
                 }
                 OutlinedButton(
                     onClick = onMeetingClick,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 ) {
-                    Text("يقابلني", maxLines = 1)
+                    Text("يقابلني", maxLines = 1, color = primaryTextColor)
                 }
                 OutlinedButton(
                     onClick = onNoteClick,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 ) {
-                    Text("ملاحظة", maxLines = 1)
+                    Text("ملاحظة", maxLines = 1, color = primaryTextColor)
                 }
             }
 
@@ -853,21 +1146,21 @@ private fun CustomerItemCard(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 ) {
-                    Text("كنسل", maxLines = 1)
+                    Text("كنسل", maxLines = 1, color = primaryTextColor)
                 }
                 OutlinedButton(
                     onClick = onWaitingLocation,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 ) {
-                    Text("بيرسل موقع", maxLines = 1)
+                    Text("بيرسل موقع", maxLines = 1, color = primaryTextColor)
                 }
                 OutlinedButton(
                     onClick = onDelivered,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 ) {
-                    Text("تم التسليم", maxLines = 1)
+                    Text("تم التسليم", maxLines = 1, color = primaryTextColor)
                 }
             }
 
@@ -877,14 +1170,14 @@ private fun CustomerItemCard(
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1565C0))
                 ) {
-                    Text("اتصال")
+                    Text("اتصال", color = Color.White)
                 }
                 Button(
                     onClick = onWhatsAppClick,
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
                 ) {
-                    Text("واتساب")
+                    Text("واتساب", color = Color.White)
                 }
             }
         }
