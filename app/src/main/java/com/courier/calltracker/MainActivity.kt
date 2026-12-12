@@ -32,7 +32,11 @@ class MainActivity : ComponentActivity() {
             }
         }.toTypedArray()
 
-        permissionsLauncher.launch(requiredPermissions)
+        try {
+            permissionsLauncher.launch(requiredPermissions)
+        } catch (_: Exception) {
+            startShiftService()
+        }
 
         val focusId = intent?.getLongExtra(EXTRA_FOCUS_CUSTOMER_ID, -1L)?.takeIf { it != -1L }
         val dao = AppDatabase.getInstance(applicationContext).customerDao()
@@ -43,11 +47,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startShiftService() {
-        val serviceIntent = Intent(this, ShiftForegroundService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
+        try {
+            val serviceIntent = Intent(this, ShiftForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+        } catch (_: Exception) {
         }
     }
 
