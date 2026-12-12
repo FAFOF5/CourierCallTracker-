@@ -15,6 +15,10 @@ enum class ThemeModeOption {
     SYSTEM, LIGHT, DARK
 }
 
+enum class OverlaySizeMode {
+    COMPACT, LARGE
+}
+
 class AppSettingsStore(context: Context) {
 
     private val prefs = context.getSharedPreferences("courier_settings_prefs", Context.MODE_PRIVATE)
@@ -38,8 +42,46 @@ class AppSettingsStore(context: Context) {
     var floatingOverlayEnabled by mutableStateOf(prefs.getBoolean("floating_overlay_enabled", true))
         private set
 
+    var overlaySizeMode by mutableStateOf(
+        runCatching {
+            OverlaySizeMode.valueOf(prefs.getString("overlay_size_mode", OverlaySizeMode.LARGE.name) ?: OverlaySizeMode.LARGE.name)
+        }.getOrDefault(OverlaySizeMode.LARGE)
+    )
+        private set
+
+    var unknownNumberLabel by mutableStateOf(
+        prefs.getString("unknown_number_label", "رقم جديد لم يتم الاتصال به") ?: "رقم جديد لم يتم الاتصال به"
+    )
+        private set
+
+    var areas by mutableStateOf(loadStringList("custom_areas", listOf("حاكمة", "الدغارير", "مختارة", "أبو حجر", "إسكان رمادة")))
+        private set
+
+    var meetingPlaces by mutableStateOf(loadStringList("meeting_places", listOf("الدغارير", "حكمي", "أبو حجر", "صامطة")))
+        private set
+
+    var quickNotePresets by mutableStateOf(
+        loadStringList("quick_note_presets", listOf("آخر 4 أرقام:", "رقم طلبية:", "السعر:", "عند الباب"))
+    )
+        private set
+
+    var dispositionReasons by mutableStateOf(
+        loadStringList("disposition_reasons", listOf("مشغول", "مغلق", "خارج التغطية", "رقم خطأ"))
+    )
+        private set
+
     var scenarios by mutableStateOf(loadScenarios())
         private set
+
+    private fun loadStringList(key: String, defaults: List<String>): List<String> {
+        val raw = prefs.getString(key, null) ?: return defaults
+        if (raw.isBlank()) return emptyList()
+        return raw.split("||").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun saveStringList(key: String, list: List<String>) {
+        prefs.edit().putString(key, list.map { it.trim() }.filter { it.isNotEmpty() }.joinToString("||")).apply()
+    }
 
     private fun loadScenarios(): List<WhatsAppScenario> {
         val defaults = listOf(
@@ -62,17 +104,22 @@ class AppSettingsStore(context: Context) {
         newRetryDelayMinutes: Int,
         newRingAlertSeconds: Int,
         newThemeMode: ThemeModeOption,
-        newOverlayEnabled: Boolean
+        newOverlayEnabled: Boolean,
+        newOverlaySizeMode: OverlaySizeMode,
+        newUnknownLabel: String
     ) {
         val clampedAttempts = newMaxAttempts.coerceIn(1, 10)
         val clampedDelay = newRetryDelayMinutes.coerceAtLeast(1)
         val clampedRing = newRingAlertSeconds.coerceIn(3, 120)
+        val cleanUnknown = newUnknownLabel.trim().ifBlank { "رقم جديد لم يتم الاتصال به" }
 
         maxAttempts = clampedAttempts
         retryDelayMinutes = clampedDelay
         ringAlertSeconds = clampedRing
         themeMode = newThemeMode
         floatingOverlayEnabled = newOverlayEnabled
+        overlaySizeMode = newOverlaySizeMode
+        unknownNumberLabel = cleanUnknown
 
         prefs.edit()
             .putInt("max_attempts", clampedAttempts)
@@ -80,7 +127,40 @@ class AppSettingsStore(context: Context) {
             .putInt("ring_alert_seconds", clampedRing)
             .putString("theme_mode", newThemeMode.name)
             .putBoolean("floating_overlay_enabled", newOverlayEnabled)
+            .putString("overlay_size_mode", newOverlaySizeMode.name)
+            .putString("unknown_number_label", cleanUnknown)
             .apply()
+    }
+
+    fun toggleOverlaySize(): OverlaySizeMode {
+        val next = if (overlaySizeMode == OverlaySizeMode.LARGE) OverlaySizeMode.COMPACT else OverlaySizeMode.LARGE
+        overlaySizeMode = next
+        prefs.edit().putString("overlay_size_mode", next.name).apply()
+        return next
+    }
+
+    fun updateAreas(newAreas: List<String>) {
+        val clean = newAreas.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        areas = clean
+        saveStringList("custom_areas", clean)
+    }
+
+    fun updateMeetingPlaces(newPlaces: List<String>) {
+        val clean = newPlaces.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        meetingPlaces = clean
+        saveStringList("meeting_places", clean)
+    }
+
+    fun updateQuickNotePresets(newPresets: List<String>) {
+        val clean = newPresets.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        quickNotePresets = clean
+        saveStringList("quick_note_presets", clean)
+    }
+
+    fun updateDispositionReasons(newReasons: List<String>) {
+        val clean = newReasons.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        dispositionReasons = clean
+        saveStringList("disposition_reasons", clean)
     }
 
     fun saveScenarios(updated: List<WhatsAppScenario>) {
@@ -94,3 +174,4 @@ class AppSettingsStore(context: Context) {
         editor.apply()
     }
 }
+
