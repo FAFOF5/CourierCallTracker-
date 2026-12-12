@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.ContactsContract
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -59,7 +60,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.courier.calltracker.data.AppDatabase
 import com.courier.calltracker.data.AppSettingsStore
-import com.courier.calltracker.data.ContactsAndTimeHelper
 import com.courier.calltracker.data.CustomerDao
 import com.courier.calltracker.data.CustomerEntity
 import com.courier.calltracker.data.CustomerStatus
@@ -70,6 +70,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private enum class MainSection(val title: String) {
     ALL("الكل"),
@@ -152,22 +155,26 @@ fun TrackerScreen(
                 context, Manifest.permission.READ_CONTACTS
             ) == PackageManager.PERMISSION_GRANTED
 
-            val contactsMap = if (hasContactsPerm) {
-                withContext(Dispatchers.IO) { ContactsAndTimeHelper.loadContactsMap(context) }
-            } else emptyMap()
+            val contactsMap: Map<String, String> = if (hasContactsPerm) {
+                withContext(Dispatchers.IO) { loadPhoneContactsMap(context) }
+            } else {
+                emptyMap()
+            }
 
             withContext(Dispatchers.IO) {
                 val currentList = dao.getAllOnce()
                 val nextCache = HashMap<String, CustomerEntity>(currentList.size + 16)
                 for (cust in currentList) {
-                    val matchedName = contactsMap[cust.phoneNumber]
+                    val matchedName: String? = contactsMap[cust.phoneNumber]
                         ?: contactsMap[cust.phoneNumber.takeLast(9)]
-                        ?: cust.contactName
-                    val updated = if (matchedName.isNotBlank() && matchedName != cust.contactName) {
-                        val copyObj = cust.copy(contactName = matchedName)
+                    val finalName = if (!matchedName.isNullOrBlank()) matchedName else cust.contactName
+                    val updated = if (finalName.isNotBlank() && finalName != cust.contactName) {
+                        val copyObj = cust.copy(contactName = finalName)
                         dao.update(copyObj)
                         copyObj
-                    } else cust
+                    } else {
+                        cust
+                    }
                     nextCache[updated.phoneNumber] = updated
                 }
                 AppDatabase.fastMemoryCache.clear()
@@ -185,7 +192,6 @@ fun TrackerScreen(
         dayCustomers.filter { it.status == CustomerStatus.PENDING_RETRY }
     }
 
-    // تنبيه ذكي للمعلقين (موقع أو مقابلة) أكثر من 30 دقيقة
     val stalePendingCount = remember(dayCustomers) {
         val now = System.currentTimeMillis()
         dayCustomers.count {
@@ -194,7 +200,6 @@ fun TrackerScreen(
         }
     }
 
-    // تنبيه ذكي للمتبقي في المنطقة الحالية (لم يتصل به أو محاولة 1)
     val remainingInAreaCount = remember(dayCustomers, activeAreaName) {
         if (activeAreaName.isBlank()) 0
         else dayCustomers.count {
@@ -311,7 +316,6 @@ fun TrackerScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            // شريط التنقل بين اليوم الحالي والأيام السابقة دون خلط
             ScrollableTabRow(
                 selectedTabIndex = (listOf(todayKey) + previousDays).indexOf(selectedDayKey).coerceAtLeast(0)
             ) {
@@ -354,7 +358,6 @@ fun TrackerScreen(
                 }
             }
 
-            // التنبيه الذكي للمعلقين أو المتبقي في المنطقة
             if (stalePendingCount > 0 || (selectedSection == MainSection.AREAS && remainingInAreaCount > 0)) {
                 val alertParts = buildList {
                     if (stalePendingCount > 0) add("⏰ $stalePendingCount معلق (موقع/مقابلة) تجاوز 30 دقيقة")
@@ -793,8 +796,8 @@ fun TrackerScreen(
                         .distinct()
 
                     scope.launch {
-                        val contactsMap = withContext(Dispatchers.IO) {
-                            ContactsAndTimeHelper.loadContactsMap(context)
+                        val contactsMap: Map<String, String> = withContext(Dispatchers.IO) {
+                            loadPhoneContactsMap(context)
                         }
                         val existingTodaySet = dao.getAllOnce()
                             .filter { it.dayKey == todayKey }
@@ -802,7 +805,9 @@ fun TrackerScreen(
                             .toHashSet()
                         tokens.forEach { num ->
                             if (!existingTodaySet.contains(num)) {
-                                val matchedName = contactsMap[num] ?: contactsMap[num.takeLast(9)].orEmpty()
+                                val matchedName: String = contactsMap[num]
+                                    ?: contactsMap[num.takeLast(9)]
+                                    ?: ""
                                 val entity = CustomerEntity(
                                     phoneNumber = num,
                                     contactName = matchedName,
@@ -1427,7 +1432,7 @@ private fun CustomerItemCard(
             }
 
             Text(
-                text = "آخر اتصال: ${ContactsAndTimeHelper.formatRelativeCallTime(customer.lastCallTimestamp)}",
+                text = "آخر اتصال: ${formatRelativeCallTimeText(customer.lastCallTimestamp)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = secondaryTextColor
             )
@@ -1458,7 +1463,6 @@ private fun CustomerItemCard(
                 )
             }
 
-            // أزرار النسخ السريع (الرقم، التتبع، السطر المجمّع)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = onCopyPhone,
@@ -1580,6 +1584,62 @@ private fun CustomerItemCard(
             }
         }
     }
+}
+
+private fun loadPhoneContactsMap(context: Context): Map<String, String> {
+    val result = HashMap<String, String>()
+    try {
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.NUMBER,
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+        )
+        context.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            projection,
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+            val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+            while (cursor.moveToNext()) {
+                val rawNum = if (numIdx >= 0) cursor.getString(numIdx) else null
+                val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                if (!rawNum.isNullOrBlank() && !name.isNullOrBlank()) {
+                    val norm = AppDatabase.normalizePhone(rawNum)
+                    val cleanName = name.trim()
+                    if (norm.isNotBlank() && !result.containsKey(norm)) {
+                        result[norm] = cleanName
+                    }
+                    val tail9 = norm.takeLast(9)
+                    if (tail9.length == 9 && !result.containsKey(tail9)) {
+                        result[tail9] = cleanName
+                    }
+                }
+            }
+        }
+    } catch (_: Exception) {
+    }
+    return result
+}
+
+private fun formatRelativeCallTimeText(timestampMs: Long?, nowMs: Long = System.currentTimeMillis()): String {
+    if (timestampMs == null || timestampMs <= 0L) return "لم يُتصل به بعد"
+    val diffMs = (nowMs - timestampMs).coerceAtLeast(0L)
+    val minutes = diffMs / 60_000L
+    val hours = diffMs / 3_600_000L
+    val days = diffMs / 86_400_000L
+
+    val exactTime = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(timestampMs))
+    val relative = when {
+        minutes < 1L -> "الآن"
+        minutes < 60L -> "قبل $minutes دقيقة"
+        hours < 24L -> "قبل $hours ساعة"
+        days == 1L -> "قبل يوم"
+        days == 2L -> "قبل يومين"
+        else -> "قبل $days أيام"
+    }
+    return "$relative ($exactTime)"
 }
 
 private fun dialNumber(context: Context, phone: String) {
