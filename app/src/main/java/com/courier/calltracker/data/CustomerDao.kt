@@ -9,9 +9,11 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface CustomerDao {
-
-    @Query("SELECT * FROM customers ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM customers ORDER BY isUrgent DESC, updatedAt DESC")
     fun observeAll(): Flow<List<CustomerEntity>>
+
+    @Query("SELECT * FROM customers")
+    suspend fun getAllOnce(): List<CustomerEntity>
 
     @Query("SELECT * FROM customers WHERE phoneNumber = :phone LIMIT 1")
     suspend fun findByPhone(phone: String): CustomerEntity?
@@ -28,3 +30,4 @@ interface CustomerDao {
     @Query("DELETE FROM customers")
     suspend fun clearAll()
 }
+
