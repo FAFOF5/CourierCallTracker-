@@ -4,11 +4,12 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 
 object CustomerStatus {
-    const val PENDING_RETRY = "PENDING_RETRY"       // لم يرد - بانتظار إعادة الاتصال كل ساعتين
+    const val PENDING_RETRY = "PENDING_RETRY"       // لم يرد - يعرض في تبويبات المحاولات (1، 2، 3...)
     const val WAITING_LOCATION = "WAITING_LOCATION" // رد أو وعد بإرسال الموقع
-    const val VERBAL_CANCEL = "VERBAL_CANCEL"       // قال كنسل شفهياً - لا يتصل به
-    const val COMPLETED_3X = "COMPLETED_3X"         // أتم 3 محاولات دون رد
-    const val DELIVERED = "DELIVERED"               // تم التسليم / انتهى
+    const val MEETING = "MEETING"                   // يقابلني في مكان محدد
+    const val VERBAL_CANCEL = "VERBAL_CANCEL"       // قال كنسل شفهياً
+    const val COMPLETED_3X = "COMPLETED_3X"         // استوفى الحد الأقصى من المحاولات دون رد
+    const val DELIVERED = "DELIVERED"               // تم التسليم
 }
 
 @Entity(tableName = "customers")
@@ -18,6 +19,9 @@ data class CustomerEntity(
     val attemptsCount: Int = 0,
     val maxAttempts: Int = 3,
     val status: String = CustomerStatus.PENDING_RETRY,
+    val isUrgent: Boolean = false,
+    val meetingPlace: String = "",
+    val dispositionReason: String = "",
     val quickNote: String = "",
     val lastCallTimestamp: Long? = null,
     val nextRetryTimestamp: Long? = null,
