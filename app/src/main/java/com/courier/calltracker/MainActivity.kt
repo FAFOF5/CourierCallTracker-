@@ -1,0 +1,57 @@
+package com.courier.calltracker
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import com.courier.calltracker.data.AppDatabase
+import com.courier.calltracker.service.ShiftForegroundService
+import com.courier.calltracker.ui.TrackerScreen
+
+class MainActivity : ComponentActivity() {
+
+    private val permissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        startShiftService()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val requiredPermissions = mutableListOf(
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CALL_LOG
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }.toTypedArray()
+
+        permissionsLauncher.launch(requiredPermissions)
+
+        val focusId = intent?.getLongExtra(EXTRA_FOCUS_CUSTOMER_ID, -1L)?.takeIf { it != -1L }
+        val dao = AppDatabase.getInstance(applicationContext).customerDao()
+
+        setContent {
+            TrackerScreen(dao = dao, focusedCustomerId = focusId)
+        }
+    }
+
+    private fun startShiftService() {
+        val serviceIntent = Intent(this, ShiftForegroundService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+    }
+
+    companion object {
+        const val EXTRA_FOCUS_CUSTOMER_ID = "extra_focus_customer_id"
+    }
+}
