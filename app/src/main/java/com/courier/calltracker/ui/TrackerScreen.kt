@@ -68,6 +68,7 @@ import java.util.Date
 import java.util.Locale
 
 private enum class MainSection(val title: String) {
+    ALL("الكل"),
     AREAS("المناطق"),
     ATTEMPTS("محاولات لم يرد"),
     WAITING_LOCATION("بانتظار الموقع"),
@@ -88,16 +89,22 @@ fun TrackerScreen(
     val scope = rememberCoroutineScope()
     val allCustomers by dao.observeAll().collectAsState(initial = emptyList())
 
-    // تحديث كاش الذاكرة باستمرار لسرعة النافذة العائمة
+    // تحديث كاش السرعة الفورية لـ 200+ عميل بكفاءة
     LaunchedEffect(allCustomers) {
+        val nextMap = HashMap<String, CustomerEntity>(allCustomers.size + 16)
+        for (item in allCustomers) {
+            nextMap[item.phoneNumber] = item
+        }
         AppDatabase.fastMemoryCache.clear()
-        allCustomers.forEach { AppDatabase.fastMemoryCache[it.phoneNumber] = it }
+        AppDatabase.fastMemoryCache.putAll(nextMap)
     }
 
-    var selectedSection by remember { mutableStateOf(MainSection.ATTEMPTS) }
-    var selectedAttemptSubTab by remember { mutableStateOf(0) } // 0 = جدد لم يتصل بهم، 1..N = محاولات
+    var selectedSection by remember { mutableStateOf(MainSection.ALL) }
+    // -1 = الكل، 0 = جديد (0)، 1..N = محاولة 1..N
+    var selectedAttemptSubTab by remember { mutableStateOf(-1) }
     var selectedAreaIndex by remember { mutableStateOf(0) }
-    var selectedAreaCallSubTab by remember { mutableStateOf(0) } // 0 = لم يتصل به، 1، 2، 3
+    // -1 = الكل، 0 = لم يتصل به، 1، 2، 3
+    var selectedAreaCallSubTab by remember { mutableStateOf(-1) }
     var urgentOnlyFilter by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
@@ -110,46 +117,74 @@ fun TrackerScreen(
     var whatsappTarget by remember { mutableStateOf<CustomerEntity?>(null) }
     var areaAssignTarget by remember { mutableStateOf<CustomerEntity?>(null) }
 
-    // وضع الاتصال المتتابع
     var sequentialActive by remember { mutableStateOf(false) }
     var sequentialQueueIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var sequentialIndex by remember { mutableStateOf(0) }
     var baselineTimestamp by remember { mutableStateOf(0L) }
 
-    val activeAreaName = settings.areas.getOrNull(selectedAreaIndex.coerceIn(0, (settings.areas.size - 1).coerceAtLeast(0))) ?: ""
-    val attemptCustomers = allCustomers.filter { it.status == CustomerStatus.PENDING_RETRY }
+    val activeAreaName = settings.areas.getOrNull(
+        selectedAreaIndex.coerceIn(0, (settings.areas.size - 1).coerceAtLeast(0))
+    ) ?: ""
 
-    val baseSectionList = when (selectedSection) {
-        MainSection.AREAS -> {
-            allCustomers.filter { it.areaName == activeAreaName && it.areaCallCount == selectedAreaCallSubTab }
-        }
-        MainSection.ATTEMPTS -> {
-            attemptCustomers.filter { it.attemptsCount == selectedAttemptSubTab }
-        }
-        MainSection.WAITING_LOCATION -> allCustomers.filter { it.status == CustomerStatus.WAITING_LOCATION }
-        MainSection.MEETING -> allCustomers.filter { it.status == CustomerStatus.MEETING }
-        MainSection.VERBAL_CANCEL -> allCustomers.filter { it.status == CustomerStatus.VERBAL_CANCEL }
-        MainSection.COMPLETED -> allCustomers.filter { it.status == CustomerStatus.COMPLETED_3X }
-        MainSection.DELIVERED -> allCustomers.filter { it.status == CustomerStatus.DELIVERED }
+    val attemptCustomers = remember(allCustomers) {
+        allCustomers.filter { it.status == CustomerStatus.PENDING_RETRY }
     }
 
-    val currentTabCustomers = baseSectionList
-        .filter { !urgentOnlyFilter || it.isUrgent }
-        .filter { item ->
-            val q = searchQuery.trim()
-            val qMatch = q.isBlank() ||
-                item.phoneNumber.contains(q) ||
-                item.quickNote.contains(q, ignoreCase = true) ||
-                item.areaName.contains(q, ignoreCase = true) ||
-                item.meetingPlace.contains(q, ignoreCase = true) ||
-                item.dispositionReason.contains(q, ignoreCase = true) ||
-                (q.contains("مستعجل") && item.isUrgent)
-            val fMatch = focusedCustomerId == null || item.id == focusedCustomerId || selectedSection != MainSection.ATTEMPTS
-            qMatch && fMatch
+    val currentTabCustomers = remember(
+        allCustomers,
+        attemptCustomers,
+        selectedSection,
+        selectedAttemptSubTab,
+        activeAreaName,
+        selectedAreaCallSubTab,
+        urgentOnlyFilter,
+        searchQuery,
+        focusedCustomerId
+    ) {
+        val baseList = when (selectedSection) {
+            MainSection.ALL -> allCustomers
+            MainSection.AREAS -> {
+                if (selectedAreaCallSubTab == -1) {
+                    allCustomers.filter { it.areaName == activeAreaName }
+                } else {
+                    allCustomers.filter {
+                        it.areaName == activeAreaName && it.areaCallCount == selectedAreaCallSubTab
+                    }
+                }
+            }
+            MainSection.ATTEMPTS -> {
+                if (selectedAttemptSubTab == -1) {
+                    attemptCustomers
+                } else {
+                    attemptCustomers.filter { it.attemptsCount == selectedAttemptSubTab }
+                }
+            }
+            MainSection.WAITING_LOCATION -> allCustomers.filter { it.status == CustomerStatus.WAITING_LOCATION }
+            MainSection.MEETING -> allCustomers.filter { it.status == CustomerStatus.MEETING }
+            MainSection.VERBAL_CANCEL -> allCustomers.filter { it.status == CustomerStatus.VERBAL_CANCEL }
+            MainSection.COMPLETED -> allCustomers.filter { it.status == CustomerStatus.COMPLETED_3X }
+            MainSection.DELIVERED -> allCustomers.filter { it.status == CustomerStatus.DELIVERED }
         }
-        .sortedWith(compareByDescending<CustomerEntity> { it.isUrgent }.thenByDescending { it.updatedAt })
 
-    // مراقبة الاتصال المتتابع بناءً على تغير updatedAt بعد انتهاء المكالمة
+        val q = searchQuery.trim()
+        baseList
+            .asSequence()
+            .filter { !urgentOnlyFilter || it.isUrgent }
+            .filter { item ->
+                val qMatch = q.isEmpty() ||
+                    item.phoneNumber.contains(q) ||
+                    item.quickNote.contains(q, ignoreCase = true) ||
+                    item.areaName.contains(q, ignoreCase = true) ||
+                    item.meetingPlace.contains(q, ignoreCase = true) ||
+                    item.dispositionReason.contains(q, ignoreCase = true) ||
+                    (q.contains("مستعجل") && item.isUrgent)
+                val fMatch = focusedCustomerId == null || item.id == focusedCustomerId || selectedSection != MainSection.ATTEMPTS
+                qMatch && fMatch
+            }
+            .sortedWith(compareByDescending<CustomerEntity> { it.isUrgent }.thenByDescending { it.updatedAt })
+            .toList()
+    }
+
     LaunchedEffect(sequentialActive, sequentialIndex, baselineTimestamp, allCustomers) {
         if (!sequentialActive) return@LaunchedEffect
         val currentId = sequentialQueueIds.getOrNull(sequentialIndex) ?: run {
@@ -158,7 +193,7 @@ fun TrackerScreen(
         }
         val currentObj = allCustomers.find { it.id == currentId }
         if (currentObj != null && currentObj.updatedAt > baselineTimestamp) {
-            delay(2000L)
+            delay(1800L)
             val nextIdx = sequentialIndex + 1
             val nextId = sequentialQueueIds.getOrNull(nextIdx)
             val nextObj = allCustomers.find { it.id == nextId }
@@ -178,7 +213,7 @@ fun TrackerScreen(
             TopAppBar(
                 title = {
                     Text(
-                        "متابع المندوب (${allCustomers.size})",
+                        "RoutePulse (${allCustomers.size})",
                         fontWeight = FontWeight.Bold
                     )
                 },
@@ -252,12 +287,13 @@ fun TrackerScreen(
                 singleLine = true
             )
 
-            // التبويبات الرئيسية
+            // التبويبات الرئيسية (الكل أولاً ثم باقي الأقسام)
             ScrollableTabRow(
                 selectedTabIndex = MainSection.entries.indexOf(selectedSection)
             ) {
                 MainSection.entries.forEach { section ->
                     val count = when (section) {
+                        MainSection.ALL -> allCustomers.size
                         MainSection.AREAS -> allCustomers.count { it.areaName.isNotBlank() }
                         MainSection.ATTEMPTS -> attemptCustomers.size
                         MainSection.WAITING_LOCATION -> allCustomers.count { it.status == CustomerStatus.WAITING_LOCATION }
@@ -291,21 +327,32 @@ fun TrackerScreen(
                                 selected = selectedAreaIndex == idx,
                                 onClick = {
                                     selectedAreaIndex = idx
-                                    selectedAreaCallSubTab = 0
+                                    selectedAreaCallSubTab = -1
                                 },
                                 text = { Text("$area ($areaTotal)") }
                             )
                         }
                     }
 
-                    // تبويبات فرعية داخل المنطقة المختارة حسب عدد اتصالات المنطقة (0 = لم يتصل به، 1، 2، 3)
-                    val areaSubTitles = listOf("لم يُتصل به", "تم الاتصال 1", "تم الاتصال 2", "تم الاتصال 3")
-                    ScrollableTabRow(selectedTabIndex = selectedAreaCallSubTab) {
-                        areaSubTitles.forEachIndexed { callIdx, label ->
-                            val subCount = allCustomers.count { it.areaName == activeAreaName && it.areaCallCount == callIdx }
+                    // أول خيار فرعي داخل كل منطقة هو "الكل" ثم "لم يُتصل به" ثم 1، 2، 3
+                    val areaSubOptions = listOf(
+                        -1 to "الكل",
+                        0 to "لم يُتصل به",
+                        1 to "تم الاتصال 1",
+                        2 to "تم الاتصال 2",
+                        3 to "تم الاتصال 3"
+                    )
+                    val selectedAreaSubIdx = areaSubOptions.indexOfFirst { it.first == selectedAreaCallSubTab }.coerceAtLeast(0)
+                    ScrollableTabRow(selectedTabIndex = selectedAreaSubIdx) {
+                        areaSubOptions.forEach { (callCode, label) ->
+                            val subCount = if (callCode == -1) {
+                                allCustomers.count { it.areaName == activeAreaName }
+                            } else {
+                                allCustomers.count { it.areaName == activeAreaName && it.areaCallCount == callCode }
+                            }
                             Tab(
-                                selected = selectedAreaCallSubTab == callIdx,
-                                onClick = { selectedAreaCallSubTab = callIdx },
+                                selected = selectedAreaCallSubTab == callCode,
+                                onClick = { selectedAreaCallSubTab = callCode },
                                 text = { Text("$label ($subCount)") }
                             )
                         }
@@ -313,25 +360,34 @@ fun TrackerScreen(
                 }
             }
 
-            // التبويبات الفرعية للمحاولات (0 = قائمة الانتظار الأولية، 1..maxAttempts = المحاولات)
+            // التبويبات الفرعية للمحاولات: أول خيار هو "الكل" ثم "جديد (0)" ثم "محاولة 1..N"
             if (selectedSection == MainSection.ATTEMPTS) {
                 val maxAtt = settings.maxAttempts
+                val attemptTabCodes = listOf(-1) + (0..maxAtt).toList()
+                val selectedAttemptIdx = attemptTabCodes.indexOf(selectedAttemptSubTab).coerceAtLeast(0)
                 ScrollableTabRow(
-                    selectedTabIndex = selectedAttemptSubTab.coerceIn(0, maxAtt)
+                    selectedTabIndex = selectedAttemptIdx
                 ) {
-                    (0..maxAtt).forEach { attemptNum ->
-                        val subCount = attemptCustomers.count { it.attemptsCount == attemptNum }
-                        val title = if (attemptNum == 0) "جديد (0)" else "محاولة $attemptNum"
+                    attemptTabCodes.forEach { code ->
+                        val subCount = if (code == -1) {
+                            attemptCustomers.size
+                        } else {
+                            attemptCustomers.count { it.attemptsCount == code }
+                        }
+                        val title = when (code) {
+                            -1 -> "الكل"
+                            0 -> "جديد (0)"
+                            else -> "محاولة $code"
+                        }
                         Tab(
-                            selected = selectedAttemptSubTab == attemptNum,
-                            onClick = { selectedAttemptSubTab = attemptNum },
+                            selected = selectedAttemptSubTab == code,
+                            onClick = { selectedAttemptSubTab = code },
                             text = { Text("$title ($subCount)") }
                         )
                     }
                 }
             }
 
-            // شريط الفلتر والاتصال المتتابع لأي قسم
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -385,17 +441,16 @@ fun TrackerScreen(
                         customer = customer,
                         maxAttempts = settings.maxAttempts,
                         onCall = {
-                            // إذا كنا في تبويب المناطق، نزيد عداد اتصالات المنطقة فوراً ليختفي الرقم من قائمة "لم يُتصل به"
                             if (selectedSection == MainSection.AREAS && customer.areaName.isNotBlank()) {
                                 val nextAreaCount = (customer.areaCallCount + 1).coerceAtMost(3)
                                 scope.launch {
-                                    dao.update(
-                                        customer.copy(
-                                            areaCallCount = nextAreaCount,
-                                            lastCallTimestamp = System.currentTimeMillis(),
-                                            updatedAt = System.currentTimeMillis()
-                                        )
+                                    val updated = customer.copy(
+                                        areaCallCount = nextAreaCount,
+                                        lastCallTimestamp = System.currentTimeMillis(),
+                                        updatedAt = System.currentTimeMillis()
                                     )
+                                    dao.update(updated)
+                                    AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
                                 }
                             }
                             dialNumber(context, customer.phoneNumber)
@@ -403,12 +458,12 @@ fun TrackerScreen(
                         onWhatsAppClick = { whatsappTarget = customer },
                         onToggleUrgent = {
                             scope.launch {
-                                dao.update(
-                                    customer.copy(
-                                        isUrgent = !customer.isUrgent,
-                                        updatedAt = System.currentTimeMillis()
-                                    )
+                                val updated = customer.copy(
+                                    isUrgent = !customer.isUrgent,
+                                    updatedAt = System.currentTimeMillis()
                                 )
+                                dao.update(updated)
+                                AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
                             }
                         },
                         onAreaClick = { areaAssignTarget = customer },
@@ -416,39 +471,39 @@ fun TrackerScreen(
                         onNoteClick = { noteTarget = customer },
                         onVerbalCancel = {
                             scope.launch {
-                                dao.update(
-                                    customer.copy(
-                                        status = CustomerStatus.VERBAL_CANCEL,
-                                        quickNote = "كنسل شفهياً",
-                                        nextRetryTimestamp = null,
-                                        updatedAt = System.currentTimeMillis()
-                                    )
+                                val updated = customer.copy(
+                                    status = CustomerStatus.VERBAL_CANCEL,
+                                    quickNote = "كنسل شفهياً",
+                                    nextRetryTimestamp = null,
+                                    updatedAt = System.currentTimeMillis()
                                 )
+                                dao.update(updated)
+                                AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
                             }
                         },
                         onWaitingLocation = {
                             val now = System.currentTimeMillis()
                             scope.launch {
-                                dao.update(
-                                    customer.copy(
-                                        status = CustomerStatus.WAITING_LOCATION,
-                                        quickNote = if (customer.quickNote.isBlank()) "بيرسل الموقع" else customer.quickNote,
-                                        locationPromisedAt = now,
-                                        nextRetryTimestamp = null,
-                                        updatedAt = now
-                                    )
+                                val updated = customer.copy(
+                                    status = CustomerStatus.WAITING_LOCATION,
+                                    quickNote = if (customer.quickNote.isBlank()) "بيرسل الموقع" else customer.quickNote,
+                                    locationPromisedAt = now,
+                                    nextRetryTimestamp = null,
+                                    updatedAt = now
                                 )
+                                dao.update(updated)
+                                AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
                             }
                         },
                         onDelivered = {
                             scope.launch {
-                                dao.update(
-                                    customer.copy(
-                                        status = CustomerStatus.DELIVERED,
-                                        nextRetryTimestamp = null,
-                                        updatedAt = System.currentTimeMillis()
-                                    )
+                                val updated = customer.copy(
+                                    status = CustomerStatus.DELIVERED,
+                                    nextRetryTimestamp = null,
+                                    updatedAt = System.currentTimeMillis()
                                 )
+                                dao.update(updated)
+                                AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
                             }
                         }
                     )
@@ -457,19 +512,19 @@ fun TrackerScreen(
         }
     }
 
-    // نافذة إضافة أرقام دفعة واحدة
+    // نافذة إضافة أرقام دفعة واحدة بسرعة لـ 200+ رقم
     if (showAddBulkDialog) {
         var rawText by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showAddBulkDialog = false },
-            title = { Text("إضافة رقم أو قائمة أرقام") },
+            title = { Text("إضافة أرقام دفعة واحدة (200+ رقم)") },
             text = {
                 OutlinedTextField(
                     value = rawText,
                     onValueChange = { rawText = it },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(140.dp),
+                        .height(160.dp),
                     placeholder = { Text("الصق أرقام العملاء هنا...") }
                 )
             },
@@ -481,19 +536,21 @@ fun TrackerScreen(
                         .distinct()
 
                     scope.launch {
+                        val existingSet = dao.getAllOnce().map { it.phoneNumber }.toHashSet()
                         tokens.forEach { num ->
-                            if (dao.findByPhone(num) == null) {
-                                dao.insert(
-                                    CustomerEntity(
-                                        phoneNumber = num,
-                                        attemptsCount = 0,
-                                        maxAttempts = settings.maxAttempts,
-                                        status = CustomerStatus.PENDING_RETRY,
-                                        quickNote = "جاهز للاتصال"
-                                    )
+                            if (!existingSet.contains(num)) {
+                                val entity = CustomerEntity(
+                                    phoneNumber = num,
+                                    attemptsCount = 0,
+                                    maxAttempts = settings.maxAttempts,
+                                    status = CustomerStatus.PENDING_RETRY,
+                                    quickNote = "جاهز للاتصال"
                                 )
+                                val id = dao.insert(entity)
+                                AppDatabase.fastMemoryCache[num] = entity.copy(id = id)
                             }
                         }
+                        Toast.makeText(context, "تمت معالجة ${tokens.size} رقم", Toast.LENGTH_SHORT).show()
                     }
                     showAddBulkDialog = false
                 }) {
@@ -506,7 +563,6 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة تعيين المنطقة للعميل
     areaAssignTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { areaAssignTarget = null },
@@ -517,13 +573,13 @@ fun TrackerScreen(
                         OutlinedButton(
                             onClick = {
                                 scope.launch {
-                                    dao.update(
-                                        target.copy(
-                                            areaName = area,
-                                            areaCallCount = 0,
-                                            updatedAt = System.currentTimeMillis()
-                                        )
+                                    val updated = target.copy(
+                                        areaName = area,
+                                        areaCallCount = 0,
+                                        updatedAt = System.currentTimeMillis()
                                     )
+                                    dao.update(updated)
+                                    AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
                                 }
                                 areaAssignTarget = null
                             },
@@ -540,7 +596,6 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة "يقابلني" مع إمكانية إضافة أو حذف أماكن
     meetingTarget?.let { target ->
         var place by remember(target.id) { mutableStateOf(target.meetingPlace) }
         var newPlaceText by remember { mutableStateOf("") }
@@ -607,15 +662,15 @@ fun TrackerScreen(
                 Button(onClick = {
                     val finalPlace = place.trim().ifBlank { "مكان متفق عليه" }
                     scope.launch {
-                        dao.update(
-                            target.copy(
-                                status = CustomerStatus.MEETING,
-                                meetingPlace = finalPlace,
-                                quickNote = "يقابلني: $finalPlace",
-                                nextRetryTimestamp = null,
-                                updatedAt = System.currentTimeMillis()
-                            )
+                        val updated = target.copy(
+                            status = CustomerStatus.MEETING,
+                            meetingPlace = finalPlace,
+                            quickNote = "يقابلني: $finalPlace",
+                            nextRetryTimestamp = null,
+                            updatedAt = System.currentTimeMillis()
                         )
+                        dao.update(updated)
+                        AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
                     }
                     meetingTarget = null
                 }) {
@@ -628,7 +683,6 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة الملاحظات المكبرة وأسباب عدم الرد
     noteTarget?.let { target ->
         var note by remember(target.id) { mutableStateOf(target.quickNote) }
         var reason by remember(target.id) { mutableStateOf(target.dispositionReason) }
@@ -685,15 +739,15 @@ fun TrackerScreen(
                         else -> target.status
                     }
                     scope.launch {
-                        dao.update(
-                            target.copy(
-                                dispositionReason = reason,
-                                quickNote = note.trim(),
-                                status = computedStatus,
-                                nextRetryTimestamp = if (computedStatus == CustomerStatus.PENDING_RETRY) target.nextRetryTimestamp else null,
-                                updatedAt = System.currentTimeMillis()
-                            )
+                        val updated = target.copy(
+                            dispositionReason = reason,
+                            quickNote = note.trim(),
+                            status = computedStatus,
+                            nextRetryTimestamp = if (computedStatus == CustomerStatus.PENDING_RETRY) target.nextRetryTimestamp else null,
+                            updatedAt = System.currentTimeMillis()
                         )
+                        dao.update(updated)
+                        AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
                     }
                     noteTarget = null
                 }) {
@@ -706,7 +760,6 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة اختيار سيناريو الواتساب (1 إلى 6)
     whatsappTarget?.let { target ->
         val activeScenarios = settings.scenarios.filter { it.message.isNotBlank() }
         AlertDialog(
@@ -737,7 +790,6 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة ملخص اليوم
     if (showSummaryDialog) {
         val summaryText = buildString {
             appendLine("ملخص الوردية:")
@@ -773,7 +825,6 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة تأكيد التصفير الإجباري بكتابة كلمة Yes
     if (showConfirmResetDialog) {
         var confirmInput by remember { mutableStateOf("") }
         val isYesTyped = confirmInput.trim() == "Yes"
@@ -814,7 +865,6 @@ fun TrackerScreen(
         )
     }
 
-    // شاشة الإعدادات الكاملة
     if (showSettingsDialog) {
         var attemptsInput by remember { mutableStateOf(settings.maxAttempts.toString()) }
         var delayMinutesInput by remember { mutableStateOf(settings.retryDelayMinutes.toString()) }
@@ -987,7 +1037,7 @@ fun TrackerScreen(
                     settings.updateQuickNotePresets(presetsInput.lines())
                     settings.updateDispositionReasons(reasonsInput.lines())
                     settings.saveScenarios(draftScenarios)
-                    selectedAttemptSubTab = 0
+                    selectedAttemptSubTab = -1
                     showSettingsDialog = false
                     Toast.makeText(context, "تم حفظ الإعدادات", Toast.LENGTH_SHORT).show()
                 }) {
@@ -1017,7 +1067,6 @@ private fun CustomerItemCard(
 ) {
     val isDark = isSystemInDarkTheme()
 
-    // ألوان عالية التباين في الوضع الليلي والنهاري
     val bgColor = if (isDark) {
         when {
             customer.isUrgent -> Color(0xFF4C1D24)
@@ -1208,4 +1257,3 @@ private fun formatTime(timestampMs: Long): String {
     val sdf = SimpleDateFormat("hh:mm a", Locale.getDefault())
     return sdf.format(Date(timestampMs))
 }
-
