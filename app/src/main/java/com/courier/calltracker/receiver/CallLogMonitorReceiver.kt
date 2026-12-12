@@ -52,7 +52,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                         val pendingResult = goAsync()
                         CoroutineScope(Dispatchers.IO).launch {
                             try {
-                                delay(450L)
+                                delay(350L)
                                 showOverlayFromRecentCallLog(context)
                             } finally {
                                 pendingResult.finish()
@@ -71,7 +71,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                 val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        delay(1200L)
+                        delay(1000L)
                         processLastCall(context)
                     } finally {
                         pendingResult.finish()
@@ -112,6 +112,21 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
         }
     }
 
+    private suspend fun findMatchingCustomer(
+        dao: com.courier.calltracker.data.CustomerDao,
+        normalizedPhone: String
+    ): CustomerEntity? {
+        AppDatabase.fastMemoryCache[normalizedPhone]?.let { return it }
+        dao.findByPhone(normalizedPhone)?.let { return it }
+
+        val tail9 = normalizedPhone.takeLast(9)
+        if (tail9.length == 9) {
+            return AppDatabase.fastMemoryCache.values.firstOrNull { it.phoneNumber.endsWith(tail9) }
+                ?: dao.getAllOnce().firstOrNull { it.phoneNumber.endsWith(tail9) }
+        }
+        return null
+    }
+
     private suspend fun processLastCall(context: Context) {
         val hasLogPerm = ContextCompat.checkSelfPermission(
             context, Manifest.permission.READ_CALL_LOG
@@ -149,7 +164,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
             if (cleanNumber.isBlank()) return
 
             val dao = AppDatabase.getInstance(context).customerDao()
-            val existing = dao.findByPhone(cleanNumber)
+            val existing = findMatchingCustomer(dao, cleanNumber)
             val answered = durationSec > 0L
 
             if (existing == null) {
@@ -166,7 +181,8 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                         updatedAt = System.currentTimeMillis()
                     )
                     val id = dao.insert(inserted)
-                    AppDatabase.fastMemoryCache[cleanNumber] = inserted.copy(id = id)
+                    val saved = inserted.copy(id = id)
+                    AppDatabase.fastMemoryCache[cleanNumber] = saved
                 } else {
                     val reachedMax = 1 >= configuredMax
                     val nextTime = if (reachedMax) null else callDate + delayMs
@@ -181,11 +197,11 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                         updatedAt = System.currentTimeMillis()
                     )
                     val newId = dao.insert(inserted)
-                    AppDatabase.fastMemoryCache[cleanNumber] = inserted.copy(id = newId)
+                    val saved = inserted.copy(id = newId)
+                    AppDatabase.fastMemoryCache[cleanNumber] = saved
                     nextTime?.let { scheduleRetry(context, newId, it) }
                 }
             } else {
-                // إذا كان العميل مصنفاً داخل منطقة فالتقاط الاتصال يزيد عداد المنطقة ليختفي من قائمة "لم يُتصل به" في المنطقة
                 val updatedAreaCalls = if (existing.areaName.isNotBlank()) {
                     (existing.areaCallCount + 1).coerceAtMost(3)
                 } else {
@@ -202,7 +218,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                         updatedAt = System.currentTimeMillis()
                     )
                     dao.update(updated)
-                    AppDatabase.fastMemoryCache[cleanNumber] = updated
+                    AppDatabase.fastMemoryCache[existing.phoneNumber] = updated
                     return
                 }
 
@@ -220,7 +236,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                         updatedAt = System.currentTimeMillis()
                     )
                     dao.update(updated)
-                    AppDatabase.fastMemoryCache[cleanNumber] = updated
+                    AppDatabase.fastMemoryCache[existing.phoneNumber] = updated
                 } else {
                     if (newAttempts >= configuredMax) {
                         val updated = existing.copy(
@@ -234,7 +250,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                             updatedAt = System.currentTimeMillis()
                         )
                         dao.update(updated)
-                        AppDatabase.fastMemoryCache[cleanNumber] = updated
+                        AppDatabase.fastMemoryCache[existing.phoneNumber] = updated
                     } else {
                         val nextTime = callDate + delayMs
                         val updated = existing.copy(
@@ -248,7 +264,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                             updatedAt = System.currentTimeMillis()
                         )
                         dao.update(updated)
-                        AppDatabase.fastMemoryCache[cleanNumber] = updated
+                        AppDatabase.fastMemoryCache[existing.phoneNumber] = updated
                         scheduleRetry(context, existing.id, nextTime)
                     }
                 }
