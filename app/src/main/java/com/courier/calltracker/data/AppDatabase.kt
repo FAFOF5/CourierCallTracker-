@@ -6,7 +6,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import java.util.concurrent.ConcurrentHashMap
 
-@Database(entities = [CustomerEntity::class], version = 3, exportSchema = false)
+@Database(entities = [CustomerEntity::class], version = 4, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun customerDao(): CustomerDao
 
@@ -14,7 +14,6 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
-        // كاش فوري في الذاكرة لسرعة ظهور النافذة العائمة بدون أي تأخير
         val fastMemoryCache = ConcurrentHashMap<String, CustomerEntity>()
 
         fun normalizePhone(raw: String): String {
