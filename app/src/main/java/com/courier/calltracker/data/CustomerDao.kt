@@ -15,7 +15,7 @@ interface CustomerDao {
     @Query("SELECT * FROM customers")
     suspend fun getAllOnce(): List<CustomerEntity>
 
-    @Query("SELECT * FROM customers WHERE phoneNumber = :phone LIMIT 1")
+    @Query("SELECT * FROM customers WHERE phoneNumber = :phone ORDER BY updatedAt DESC LIMIT 1")
     suspend fun findByPhone(phone: String): CustomerEntity?
 
     @Query("SELECT * FROM customers WHERE id = :id LIMIT 1")
