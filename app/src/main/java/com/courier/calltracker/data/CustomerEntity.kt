@@ -2,20 +2,25 @@ package com.courier.calltracker.data
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 object CustomerStatus {
-    const val PENDING_RETRY = "PENDING_RETRY"       // لم يرد - يعرض في تبويبات المحاولات (1، 2، 3...)
-    const val WAITING_LOCATION = "WAITING_LOCATION" // رد أو وعد بإرسال الموقع
-    const val MEETING = "MEETING"                   // يقابلني في مكان محدد
-    const val VERBAL_CANCEL = "VERBAL_CANCEL"       // قال كنسل شفهياً
-    const val COMPLETED_3X = "COMPLETED_3X"         // استوفى الحد الأقصى من المحاولات دون رد
-    const val DELIVERED = "DELIVERED"               // تم التسليم
+    const val PENDING_RETRY = "PENDING_RETRY"
+    const val WAITING_LOCATION = "WAITING_LOCATION"
+    const val MEETING = "MEETING"
+    const val VERBAL_CANCEL = "VERBAL_CANCEL"
+    const val COMPLETED_3X = "COMPLETED_3X"
+    const val DELIVERED = "DELIVERED"
 }
 
 @Entity(tableName = "customers")
 data class CustomerEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val phoneNumber: String,
+    val contactName: String = "",
+    val dayKey: String = formatDayKey(System.currentTimeMillis()),
     val attemptsCount: Int = 0,
     val maxAttempts: Int = 3,
     val status: String = CustomerStatus.PENDING_RETRY,
@@ -25,8 +30,23 @@ data class CustomerEntity(
     val meetingPlace: String = "",
     val dispositionReason: String = "",
     val quickNote: String = "",
+    val orderNumber: String = "",
+    val orderPrice: String = "",
+    val orderSource: String = "",
+    val deliveryCount: Int = 0,
+    val hasSavedLocation: Boolean = false,
     val lastCallTimestamp: Long? = null,
     val nextRetryTimestamp: Long? = null,
     val locationPromisedAt: Long? = null,
     val updatedAt: Long = System.currentTimeMillis()
-)
+) {
+    fun hasImportantOrderDetails(): Boolean {
+        return orderNumber.isNotBlank() || orderPrice.isNotBlank() || orderSource.isNotBlank()
+    }
+
+    companion object {
+        fun formatDayKey(timestampMs: Long): String {
+            return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(timestampMs))
+        }
+    }
+}
