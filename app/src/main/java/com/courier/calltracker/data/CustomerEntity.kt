@@ -20,6 +20,8 @@ data class CustomerEntity(
     val maxAttempts: Int = 3,
     val status: String = CustomerStatus.PENDING_RETRY,
     val isUrgent: Boolean = false,
+    val areaName: String = "",
+    val areaCallCount: Int = 0,
     val meetingPlace: String = "",
     val dispositionReason: String = "",
     val quickNote: String = "",
