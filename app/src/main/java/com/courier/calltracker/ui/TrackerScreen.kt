@@ -1,13 +1,16 @@
 package com.courier.calltracker.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -53,19 +56,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.courier.calltracker.data.AppDatabase
 import com.courier.calltracker.data.AppSettingsStore
+import com.courier.calltracker.data.ContactsAndTimeHelper
 import com.courier.calltracker.data.CustomerDao
 import com.courier.calltracker.data.CustomerEntity
 import com.courier.calltracker.data.CustomerStatus
 import com.courier.calltracker.data.OverlaySizeMode
 import com.courier.calltracker.data.ThemeModeOption
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.URLEncoder
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 private enum class MainSection(val title: String) {
     ALL("الكل"),
@@ -89,7 +93,17 @@ fun TrackerScreen(
     val scope = rememberCoroutineScope()
     val allCustomers by dao.observeAll().collectAsState(initial = emptyList())
 
-    // تحديث كاش السرعة الفورية لـ 200+ عميل بكفاءة
+    val todayKey = remember { CustomerEntity.formatDayKey(System.currentTimeMillis()) }
+    var selectedDayKey by remember { mutableStateOf(todayKey) }
+
+    val previousDays = remember(allCustomers, todayKey) {
+        allCustomers
+            .map { it.dayKey }
+            .filter { it.isNotBlank() && it != todayKey }
+            .distinct()
+            .sortedDescending()
+    }
+
     LaunchedEffect(allCustomers) {
         val nextMap = HashMap<String, CustomerEntity>(allCustomers.size + 16)
         for (item in allCustomers) {
@@ -99,11 +113,13 @@ fun TrackerScreen(
         AppDatabase.fastMemoryCache.putAll(nextMap)
     }
 
+    val dayCustomers = remember(allCustomers, selectedDayKey) {
+        allCustomers.filter { it.dayKey == selectedDayKey }
+    }
+
     var selectedSection by remember { mutableStateOf(MainSection.ALL) }
-    // -1 = الكل، 0 = جديد (0)، 1..N = محاولة 1..N
     var selectedAttemptSubTab by remember { mutableStateOf(-1) }
     var selectedAreaIndex by remember { mutableStateOf(0) }
-    // -1 = الكل، 0 = لم يتصل به، 1، 2، 3
     var selectedAreaCallSubTab by remember { mutableStateOf(-1) }
     var urgentOnlyFilter by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -116,22 +132,78 @@ fun TrackerScreen(
     var meetingTarget by remember { mutableStateOf<CustomerEntity?>(null) }
     var whatsappTarget by remember { mutableStateOf<CustomerEntity?>(null) }
     var areaAssignTarget by remember { mutableStateOf<CustomerEntity?>(null) }
+    var orderDetailsTarget by remember { mutableStateOf<CustomerEntity?>(null) }
 
     var sequentialActive by remember { mutableStateOf(false) }
     var sequentialQueueIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var sequentialIndex by remember { mutableStateOf(0) }
     var baselineTimestamp by remember { mutableStateOf(0L) }
 
+    fun copyText(label: String, text: String) {
+        if (text.isBlank()) return
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
+    }
+
+    fun refreshContactsAndCache() {
+        scope.launch {
+            val hasContactsPerm = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_CONTACTS
+            ) == PackageManager.PERMISSION_GRANTED
+
+            val contactsMap = if (hasContactsPerm) {
+                withContext(Dispatchers.IO) { ContactsAndTimeHelper.loadContactsMap(context) }
+            } else emptyMap()
+
+            withContext(Dispatchers.IO) {
+                val currentList = dao.getAllOnce()
+                val nextCache = HashMap<String, CustomerEntity>(currentList.size + 16)
+                for (cust in currentList) {
+                    val matchedName = contactsMap[cust.phoneNumber]
+                        ?: contactsMap[cust.phoneNumber.takeLast(9)]
+                        ?: cust.contactName
+                    val updated = if (matchedName.isNotBlank() && matchedName != cust.contactName) {
+                        val copyObj = cust.copy(contactName = matchedName)
+                        dao.update(copyObj)
+                        copyObj
+                    } else cust
+                    nextCache[updated.phoneNumber] = updated
+                }
+                AppDatabase.fastMemoryCache.clear()
+                AppDatabase.fastMemoryCache.putAll(nextCache)
+            }
+            Toast.makeText(context, "تم التحديث ومزامنة الأسماء", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     val activeAreaName = settings.areas.getOrNull(
         selectedAreaIndex.coerceIn(0, (settings.areas.size - 1).coerceAtLeast(0))
     ) ?: ""
 
-    val attemptCustomers = remember(allCustomers) {
-        allCustomers.filter { it.status == CustomerStatus.PENDING_RETRY }
+    val attemptCustomers = remember(dayCustomers) {
+        dayCustomers.filter { it.status == CustomerStatus.PENDING_RETRY }
+    }
+
+    // تنبيه ذكي للمعلقين (موقع أو مقابلة) أكثر من 30 دقيقة
+    val stalePendingCount = remember(dayCustomers) {
+        val now = System.currentTimeMillis()
+        dayCustomers.count {
+            (it.status == CustomerStatus.WAITING_LOCATION || it.status == CustomerStatus.MEETING) &&
+                (now - it.updatedAt) >= 30 * 60_000L
+        }
+    }
+
+    // تنبيه ذكي للمتبقي في المنطقة الحالية (لم يتصل به أو محاولة 1)
+    val remainingInAreaCount = remember(dayCustomers, activeAreaName) {
+        if (activeAreaName.isBlank()) 0
+        else dayCustomers.count {
+            it.areaName == activeAreaName && (it.areaCallCount == 0 || it.attemptsCount <= 1)
+        }
     }
 
     val currentTabCustomers = remember(
-        allCustomers,
+        dayCustomers,
         attemptCustomers,
         selectedSection,
         selectedAttemptSubTab,
@@ -142,12 +214,12 @@ fun TrackerScreen(
         focusedCustomerId
     ) {
         val baseList = when (selectedSection) {
-            MainSection.ALL -> allCustomers
+            MainSection.ALL -> dayCustomers
             MainSection.AREAS -> {
                 if (selectedAreaCallSubTab == -1) {
-                    allCustomers.filter { it.areaName == activeAreaName }
+                    dayCustomers.filter { it.areaName == activeAreaName }
                 } else {
-                    allCustomers.filter {
+                    dayCustomers.filter {
                         it.areaName == activeAreaName && it.areaCallCount == selectedAreaCallSubTab
                     }
                 }
@@ -159,11 +231,11 @@ fun TrackerScreen(
                     attemptCustomers.filter { it.attemptsCount == selectedAttemptSubTab }
                 }
             }
-            MainSection.WAITING_LOCATION -> allCustomers.filter { it.status == CustomerStatus.WAITING_LOCATION }
-            MainSection.MEETING -> allCustomers.filter { it.status == CustomerStatus.MEETING }
-            MainSection.VERBAL_CANCEL -> allCustomers.filter { it.status == CustomerStatus.VERBAL_CANCEL }
-            MainSection.COMPLETED -> allCustomers.filter { it.status == CustomerStatus.COMPLETED_3X }
-            MainSection.DELIVERED -> allCustomers.filter { it.status == CustomerStatus.DELIVERED }
+            MainSection.WAITING_LOCATION -> dayCustomers.filter { it.status == CustomerStatus.WAITING_LOCATION }
+            MainSection.MEETING -> dayCustomers.filter { it.status == CustomerStatus.MEETING }
+            MainSection.VERBAL_CANCEL -> dayCustomers.filter { it.status == CustomerStatus.VERBAL_CANCEL }
+            MainSection.COMPLETED -> dayCustomers.filter { it.status == CustomerStatus.COMPLETED_3X }
+            MainSection.DELIVERED -> dayCustomers.filter { it.status == CustomerStatus.DELIVERED }
         }
 
         val q = searchQuery.trim()
@@ -173,30 +245,38 @@ fun TrackerScreen(
             .filter { item ->
                 val qMatch = q.isEmpty() ||
                     item.phoneNumber.contains(q) ||
+                    item.contactName.contains(q, ignoreCase = true) ||
                     item.quickNote.contains(q, ignoreCase = true) ||
                     item.areaName.contains(q, ignoreCase = true) ||
                     item.meetingPlace.contains(q, ignoreCase = true) ||
+                    item.orderNumber.contains(q, ignoreCase = true) ||
+                    item.orderSource.contains(q, ignoreCase = true) ||
                     item.dispositionReason.contains(q, ignoreCase = true) ||
-                    (q.contains("مستعجل") && item.isUrgent)
+                    (q.contains("مستعجل") && item.isUrgent) ||
+                    (q.contains("متكرر") && item.deliveryCount > 1)
                 val fMatch = focusedCustomerId == null || item.id == focusedCustomerId || selectedSection != MainSection.ATTEMPTS
                 qMatch && fMatch
             }
-            .sortedWith(compareByDescending<CustomerEntity> { it.isUrgent }.thenByDescending { it.updatedAt })
+            .sortedWith(
+                compareByDescending<CustomerEntity> { it.hasImportantOrderDetails() }
+                    .thenByDescending { it.isUrgent }
+                    .thenByDescending { it.updatedAt }
+            )
             .toList()
     }
 
-    LaunchedEffect(sequentialActive, sequentialIndex, baselineTimestamp, allCustomers) {
+    LaunchedEffect(sequentialActive, sequentialIndex, baselineTimestamp, dayCustomers) {
         if (!sequentialActive) return@LaunchedEffect
         val currentId = sequentialQueueIds.getOrNull(sequentialIndex) ?: run {
             sequentialActive = false
             return@LaunchedEffect
         }
-        val currentObj = allCustomers.find { it.id == currentId }
+        val currentObj = dayCustomers.find { it.id == currentId }
         if (currentObj != null && currentObj.updatedAt > baselineTimestamp) {
             delay(1800L)
             val nextIdx = sequentialIndex + 1
             val nextId = sequentialQueueIds.getOrNull(nextIdx)
-            val nextObj = allCustomers.find { it.id == nextId }
+            val nextObj = dayCustomers.find { it.id == nextId }
             if (nextObj != null) {
                 sequentialIndex = nextIdx
                 baselineTimestamp = System.currentTimeMillis()
@@ -213,11 +293,12 @@ fun TrackerScreen(
             TopAppBar(
                 title = {
                     Text(
-                        "RoutePulse (${allCustomers.size})",
+                        "RoutePulse (${dayCustomers.size})",
                         fontWeight = FontWeight.Bold
                     )
                 },
                 actions = {
+                    TextButton(onClick = { refreshContactsAndCache() }) { Text("تحديث") }
                     TextButton(onClick = { showAddBulkDialog = true }) { Text("+ أرقام") }
                     TextButton(onClick = { showSummaryDialog = true }) { Text("ملخص") }
                     TextButton(onClick = { showSettingsDialog = true }) { Text("الإعدادات") }
@@ -230,6 +311,73 @@ fun TrackerScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            // شريط التنقل بين اليوم الحالي والأيام السابقة دون خلط
+            ScrollableTabRow(
+                selectedTabIndex = (listOf(todayKey) + previousDays).indexOf(selectedDayKey).coerceAtLeast(0)
+            ) {
+                (listOf(todayKey) + previousDays).forEach { key ->
+                    val label = if (key == todayKey) "اليوم ($key)" else "سجل $key"
+                    Tab(
+                        selected = selectedDayKey == key,
+                        onClick = {
+                            selectedDayKey = key
+                            sequentialActive = false
+                        },
+                        text = { Text(label) }
+                    )
+                }
+            }
+
+            if (selectedDayKey != todayKey) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A8A))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "أنت تستعرض سجل يوم سابق: $selectedDayKey",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Button(onClick = { selectedDayKey = todayKey }) {
+                            Text("العودة لليوم")
+                        }
+                    }
+                }
+            }
+
+            // التنبيه الذكي للمعلقين أو المتبقي في المنطقة
+            if (stalePendingCount > 0 || (selectedSection == MainSection.AREAS && remainingInAreaCount > 0)) {
+                val alertParts = buildList {
+                    if (stalePendingCount > 0) add("⏰ $stalePendingCount معلق (موقع/مقابلة) تجاوز 30 دقيقة")
+                    if (selectedSection == MainSection.AREAS && remainingInAreaCount > 0) {
+                        add("📍 متبقي في $activeAreaName: $remainingInAreaCount رقم (لم يتصل به / محاولة 1)")
+                    }
+                }
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 3.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF78350F))
+                ) {
+                    Text(
+                        text = alertParts.joinToString("  |  "),
+                        color = Color(0xFFFEF3C7),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
             if (sequentialActive) {
                 Card(
                     modifier = Modifier
@@ -254,7 +402,7 @@ fun TrackerScreen(
                                 onClick = {
                                     val nextIdx = sequentialIndex + 1
                                     val nextId = sequentialQueueIds.getOrNull(nextIdx)
-                                    val nextObj = allCustomers.find { it.id == nextId }
+                                    val nextObj = dayCustomers.find { it.id == nextId }
                                     if (nextObj != null) {
                                         sequentialIndex = nextIdx
                                         baselineTimestamp = System.currentTimeMillis()
@@ -283,24 +431,23 @@ fun TrackerScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 4.dp),
-                placeholder = { Text("بحث بالرقم، المنطقة، الملاحظة، أو مستعجل...") },
+                placeholder = { Text("بحث بالرقم، الاسم، المنطقة، التتبع، أو متكرر...") },
                 singleLine = true
             )
 
-            // التبويبات الرئيسية (الكل أولاً ثم باقي الأقسام)
             ScrollableTabRow(
                 selectedTabIndex = MainSection.entries.indexOf(selectedSection)
             ) {
                 MainSection.entries.forEach { section ->
                     val count = when (section) {
-                        MainSection.ALL -> allCustomers.size
-                        MainSection.AREAS -> allCustomers.count { it.areaName.isNotBlank() }
+                        MainSection.ALL -> dayCustomers.size
+                        MainSection.AREAS -> dayCustomers.count { it.areaName.isNotBlank() }
                         MainSection.ATTEMPTS -> attemptCustomers.size
-                        MainSection.WAITING_LOCATION -> allCustomers.count { it.status == CustomerStatus.WAITING_LOCATION }
-                        MainSection.MEETING -> allCustomers.count { it.status == CustomerStatus.MEETING }
-                        MainSection.VERBAL_CANCEL -> allCustomers.count { it.status == CustomerStatus.VERBAL_CANCEL }
-                        MainSection.COMPLETED -> allCustomers.count { it.status == CustomerStatus.COMPLETED_3X }
-                        MainSection.DELIVERED -> allCustomers.count { it.status == CustomerStatus.DELIVERED }
+                        MainSection.WAITING_LOCATION -> dayCustomers.count { it.status == CustomerStatus.WAITING_LOCATION }
+                        MainSection.MEETING -> dayCustomers.count { it.status == CustomerStatus.MEETING }
+                        MainSection.VERBAL_CANCEL -> dayCustomers.count { it.status == CustomerStatus.VERBAL_CANCEL }
+                        MainSection.COMPLETED -> dayCustomers.count { it.status == CustomerStatus.COMPLETED_3X }
+                        MainSection.DELIVERED -> dayCustomers.count { it.status == CustomerStatus.DELIVERED }
                     }
                     Tab(
                         selected = selectedSection == section,
@@ -310,7 +457,6 @@ fun TrackerScreen(
                 }
             }
 
-            // التبويبات الفرعية لقسم المناطق
             if (selectedSection == MainSection.AREAS) {
                 if (settings.areas.isEmpty()) {
                     Text(
@@ -322,7 +468,7 @@ fun TrackerScreen(
                         selectedTabIndex = selectedAreaIndex.coerceIn(0, settings.areas.size - 1)
                     ) {
                         settings.areas.forEachIndexed { idx, area ->
-                            val areaTotal = allCustomers.count { it.areaName == area }
+                            val areaTotal = dayCustomers.count { it.areaName == area }
                             Tab(
                                 selected = selectedAreaIndex == idx,
                                 onClick = {
@@ -334,7 +480,6 @@ fun TrackerScreen(
                         }
                     }
 
-                    // أول خيار فرعي داخل كل منطقة هو "الكل" ثم "لم يُتصل به" ثم 1، 2، 3
                     val areaSubOptions = listOf(
                         -1 to "الكل",
                         0 to "لم يُتصل به",
@@ -346,9 +491,9 @@ fun TrackerScreen(
                     ScrollableTabRow(selectedTabIndex = selectedAreaSubIdx) {
                         areaSubOptions.forEach { (callCode, label) ->
                             val subCount = if (callCode == -1) {
-                                allCustomers.count { it.areaName == activeAreaName }
+                                dayCustomers.count { it.areaName == activeAreaName }
                             } else {
-                                allCustomers.count { it.areaName == activeAreaName && it.areaCallCount == callCode }
+                                dayCustomers.count { it.areaName == activeAreaName && it.areaCallCount == callCode }
                             }
                             Tab(
                                 selected = selectedAreaCallSubTab == callCode,
@@ -360,14 +505,11 @@ fun TrackerScreen(
                 }
             }
 
-            // التبويبات الفرعية للمحاولات: أول خيار هو "الكل" ثم "جديد (0)" ثم "محاولة 1..N"
             if (selectedSection == MainSection.ATTEMPTS) {
                 val maxAtt = settings.maxAttempts
                 val attemptTabCodes = listOf(-1) + (0..maxAtt).toList()
                 val selectedAttemptIdx = attemptTabCodes.indexOf(selectedAttemptSubTab).coerceAtLeast(0)
-                ScrollableTabRow(
-                    selectedTabIndex = selectedAttemptIdx
-                ) {
+                ScrollableTabRow(selectedTabIndex = selectedAttemptIdx) {
                     attemptTabCodes.forEach { code ->
                         val subCount = if (code == -1) {
                             attemptCustomers.size
@@ -440,6 +582,35 @@ fun TrackerScreen(
                     CustomerItemCard(
                         customer = customer,
                         maxAttempts = settings.maxAttempts,
+                        isPreviousDay = customer.dayKey != todayKey,
+                        onPromoteToToday = {
+                            scope.launch {
+                                val promoted = customer.copy(
+                                    dayKey = todayKey,
+                                    attemptsCount = 0,
+                                    areaCallCount = 0,
+                                    status = CustomerStatus.PENDING_RETRY,
+                                    nextRetryTimestamp = null,
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                                dao.update(promoted)
+                                AppDatabase.fastMemoryCache[promoted.phoneNumber] = promoted
+                                selectedDayKey = todayKey
+                                Toast.makeText(context, "تم ترحيل الرقم لليوم وبدء العداد", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onCopyPhone = { copyText("رقم الجوال", customer.phoneNumber) },
+                        onCopyTracking = { copyText("رقم التتبع", customer.orderNumber) },
+                        onCopyCombined = {
+                            val line = listOfNotNull(
+                                customer.phoneNumber.takeIf { it.isNotBlank() },
+                                customer.areaName.takeIf { it.isNotBlank() }?.let { "منطقة: $it" },
+                                customer.orderNumber.takeIf { it.isNotBlank() }?.let { "تتبع: $it" },
+                                customer.orderPrice.takeIf { it.isNotBlank() }?.let { "سعر: $it" },
+                                customer.quickNote.takeIf { it.isNotBlank() }
+                            ).joinToString(" | ")
+                            copyText("السطر الكامل", line)
+                        },
                         onCall = {
                             if (selectedSection == MainSection.AREAS && customer.areaName.isNotBlank()) {
                                 val nextAreaCount = (customer.areaCallCount + 1).coerceAtMost(3)
@@ -469,6 +640,7 @@ fun TrackerScreen(
                         onAreaClick = { areaAssignTarget = customer },
                         onMeetingClick = { meetingTarget = customer },
                         onNoteClick = { noteTarget = customer },
+                        onOrderDetailsClick = { orderDetailsTarget = customer },
                         onVerbalCancel = {
                             scope.launch {
                                 val updated = customer.copy(
@@ -486,6 +658,7 @@ fun TrackerScreen(
                             scope.launch {
                                 val updated = customer.copy(
                                     status = CustomerStatus.WAITING_LOCATION,
+                                    hasSavedLocation = true,
                                     quickNote = if (customer.quickNote.isBlank()) "بيرسل الموقع" else customer.quickNote,
                                     locationPromisedAt = now,
                                     nextRetryTimestamp = null,
@@ -499,6 +672,8 @@ fun TrackerScreen(
                             scope.launch {
                                 val updated = customer.copy(
                                     status = CustomerStatus.DELIVERED,
+                                    deliveryCount = customer.deliveryCount + 1,
+                                    hasSavedLocation = true,
                                     nextRetryTimestamp = null,
                                     updatedAt = System.currentTimeMillis()
                                 )
@@ -512,12 +687,94 @@ fun TrackerScreen(
         }
     }
 
-    // نافذة إضافة أرقام دفعة واحدة بسرعة لـ 200+ رقم
+    orderDetailsTarget?.let { target ->
+        var expanded by remember(target.id) { mutableStateOf(true) }
+        var orderNum by remember(target.id) { mutableStateOf(target.orderNumber) }
+        var orderPrice by remember(target.id) { mutableStateOf(target.orderPrice) }
+        var orderSource by remember(target.id) { mutableStateOf(target.orderSource) }
+        val sources = listOf("شي إن", "تيمو", "متاجر أخرى")
+
+        AlertDialog(
+            onDismissRequest = { orderDetailsTarget = null },
+            containerColor = Color(0xFF450A0A),
+            title = {
+                Text(
+                    "🚨 تفاصيل الطلبية: ${target.phoneNumber}",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { expanded = !expanded },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (expanded) "▲ طي الحقول" else "▼ توسيع الحقول",
+                            color = Color.White
+                        )
+                    }
+
+                    if (expanded) {
+                        OutlinedTextField(
+                            value = orderNum,
+                            onValueChange = { orderNum = it },
+                            label = { Text("رقم التتبع / الطلبية", color = Color(0xFFFECACA)) },
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = orderPrice,
+                            onValueChange = { orderPrice = it },
+                            label = { Text("السعر", color = Color(0xFFFECACA)) },
+                            singleLine = true
+                        )
+                        Text("مصدر الطلبية:", color = Color.White, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            sources.forEach { src ->
+                                FilterChip(
+                                    selected = orderSource == src,
+                                    onClick = { orderSource = if (orderSource == src) "" else src },
+                                    label = { Text(src) }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val updated = target.copy(
+                                orderNumber = orderNum.trim(),
+                                orderPrice = orderPrice.trim(),
+                                orderSource = orderSource.trim(),
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            dao.update(updated)
+                            AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
+                        }
+                        orderDetailsTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                ) {
+                    Text("حفظ", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { orderDetailsTarget = null }) {
+                    Text("إغلاق", color = Color.White)
+                }
+            }
+        )
+    }
+
     if (showAddBulkDialog) {
         var rawText by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showAddBulkDialog = false },
-            title = { Text("إضافة أرقام دفعة واحدة (200+ رقم)") },
+            title = { Text("إضافة أرقام دفعة واحدة") },
             text = {
                 OutlinedTextField(
                     value = rawText,
@@ -536,11 +793,20 @@ fun TrackerScreen(
                         .distinct()
 
                     scope.launch {
-                        val existingSet = dao.getAllOnce().map { it.phoneNumber }.toHashSet()
+                        val contactsMap = withContext(Dispatchers.IO) {
+                            ContactsAndTimeHelper.loadContactsMap(context)
+                        }
+                        val existingTodaySet = dao.getAllOnce()
+                            .filter { it.dayKey == todayKey }
+                            .map { it.phoneNumber }
+                            .toHashSet()
                         tokens.forEach { num ->
-                            if (!existingSet.contains(num)) {
+                            if (!existingTodaySet.contains(num)) {
+                                val matchedName = contactsMap[num] ?: contactsMap[num.takeLast(9)].orEmpty()
                                 val entity = CustomerEntity(
                                     phoneNumber = num,
+                                    contactName = matchedName,
+                                    dayKey = todayKey,
                                     attemptsCount = 0,
                                     maxAttempts = settings.maxAttempts,
                                     status = CustomerStatus.PENDING_RETRY,
@@ -550,7 +816,7 @@ fun TrackerScreen(
                                 AppDatabase.fastMemoryCache[num] = entity.copy(id = id)
                             }
                         }
-                        Toast.makeText(context, "تمت معالجة ${tokens.size} رقم", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "تمت إضافة ${tokens.size} رقم", Toast.LENGTH_SHORT).show()
                     }
                     showAddBulkDialog = false
                 }) {
@@ -792,23 +1058,22 @@ fun TrackerScreen(
 
     if (showSummaryDialog) {
         val summaryText = buildString {
-            appendLine("ملخص الوردية:")
-            appendLine("إجمالي العملاء: ${allCustomers.size}")
-            appendLine("تم التسليم: ${allCustomers.count { it.status == CustomerStatus.DELIVERED }}")
-            appendLine("بانتظار الموقع: ${allCustomers.count { it.status == CustomerStatus.WAITING_LOCATION }}")
-            appendLine("مقابلة: ${allCustomers.count { it.status == CustomerStatus.MEETING }}")
-            appendLine("كنسل شفهياً: ${allCustomers.count { it.status == CustomerStatus.VERBAL_CANCEL }}")
-            appendLine("مكتمل المحاولات: ${allCustomers.count { it.status == CustomerStatus.COMPLETED_3X }}")
+            appendLine("ملخص ($selectedDayKey):")
+            appendLine("إجمالي العملاء: ${dayCustomers.size}")
+            appendLine("عملاء متكررون: ${dayCustomers.count { it.deliveryCount > 1 }}")
+            appendLine("تم التسليم: ${dayCustomers.count { it.status == CustomerStatus.DELIVERED }}")
+            appendLine("بانتظار الموقع: ${dayCustomers.count { it.status == CustomerStatus.WAITING_LOCATION }}")
+            appendLine("مقابلة: ${dayCustomers.count { it.status == CustomerStatus.MEETING }}")
+            appendLine("كنسل شفهياً: ${dayCustomers.count { it.status == CustomerStatus.VERBAL_CANCEL }}")
+            appendLine("مكتمل المحاولات: ${dayCustomers.count { it.status == CustomerStatus.COMPLETED_3X }}")
         }
         AlertDialog(
             onDismissRequest = { showSummaryDialog = false },
-            title = { Text("ملخص اليوم") },
+            title = { Text("ملخص السجل") },
             text = { Text(summaryText) },
             confirmButton = {
                 Button(onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("daily_summary", summaryText))
-                    Toast.makeText(context, "تم نسخ الملخص", Toast.LENGTH_SHORT).show()
+                    copyText("ملخص السجل", summaryText)
                     showSummaryDialog = false
                 }) {
                     Text("نسخ الملخص")
@@ -819,7 +1084,7 @@ fun TrackerScreen(
                     showSummaryDialog = false
                     showConfirmResetDialog = true
                 }) {
-                    Text("تصفير اليوم", color = Color(0xFFEF4444))
+                    Text("تصفير السجل", color = Color(0xFFEF4444))
                 }
             }
         )
@@ -831,10 +1096,10 @@ fun TrackerScreen(
 
         AlertDialog(
             onDismissRequest = { showConfirmResetDialog = false },
-            title = { Text("تأكيد مسح جميع بيانات اليوم") },
+            title = { Text("تأكيد مسح جميع السجل") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("تحذير: سيتم مسح جميع الأرقام والملاحظات نهائياً. اكتب كلمة Yes بالضبط لتفعيل زر التصفير:")
+                    Text("تحذير: سيتم مسح جميع الأرقام والسجل التاريخي نهائياً. اكتب كلمة Yes بالضبط لتفعيل زر التصفير:")
                     OutlinedTextField(
                         value = confirmInput,
                         onValueChange = { confirmInput = it },
@@ -852,7 +1117,7 @@ fun TrackerScreen(
                             AppDatabase.fastMemoryCache.clear()
                         }
                         showConfirmResetDialog = false
-                        Toast.makeText(context, "تم تصفير بيانات اليوم", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "تم مسح السجل", Toast.LENGTH_SHORT).show()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828))
                 ) {
@@ -906,7 +1171,7 @@ fun TrackerScreen(
                     OutlinedTextField(
                         value = attemptsInput,
                         onValueChange = { attemptsInput = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("عدد المحاولات (مثلاً 3 أو 4 أو 5)") },
+                        label = { Text("عدد المحاولات") },
                         singleLine = true
                     )
 
@@ -1055,19 +1320,28 @@ fun TrackerScreen(
 private fun CustomerItemCard(
     customer: CustomerEntity,
     maxAttempts: Int,
+    isPreviousDay: Boolean,
+    onPromoteToToday: () -> Unit,
+    onCopyPhone: () -> Unit,
+    onCopyTracking: () -> Unit,
+    onCopyCombined: () -> Unit,
     onCall: () -> Unit,
     onWhatsAppClick: () -> Unit,
     onToggleUrgent: () -> Unit,
     onAreaClick: () -> Unit,
     onMeetingClick: () -> Unit,
     onNoteClick: () -> Unit,
+    onOrderDetailsClick: () -> Unit,
     onVerbalCancel: () -> Unit,
     onWaitingLocation: () -> Unit,
     onDelivered: () -> Unit
 ) {
     val isDark = isSystemInDarkTheme()
+    val hasImportantOrder = customer.hasImportantOrderDetails()
 
-    val bgColor = if (isDark) {
+    val bgColor = if (hasImportantOrder) {
+        if (isDark) Color(0xFF5A151A) else Color(0xFFFEE2E2)
+    } else if (isDark) {
         when {
             customer.isUrgent -> Color(0xFF4C1D24)
             customer.status == CustomerStatus.MEETING -> Color(0xFF133B3A)
@@ -1087,11 +1361,13 @@ private fun CustomerItemCard(
         }
     }
 
+    val border = if (hasImportantOrder) BorderStroke(2.dp, Color(0xFFDC2626)) else null
     val primaryTextColor = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
-    val secondaryTextColor = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
+    val secondaryTextColor = if (isDark) Color(0xFFE2E8F0) else Color(0xFF334155)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
+        border = border,
         colors = CardDefaults.cardColors(containerColor = bgColor)
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1099,8 +1375,9 @@ private fun CustomerItemCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                val nameDisplay = customer.contactName.takeIf { it.isNotBlank() }?.let { " - $it" } ?: ""
                 Text(
-                    text = if (customer.isUrgent) "⭐ ${customer.phoneNumber}" else customer.phoneNumber,
+                    text = if (customer.isUrgent) "⭐ ${customer.phoneNumber}$nameDisplay" else "${customer.phoneNumber}$nameDisplay",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = primaryTextColor
@@ -1113,6 +1390,33 @@ private fun CustomerItemCard(
                 )
             }
 
+            if (customer.deliveryCount > 1 || customer.hasSavedLocation) {
+                val badges = buildList {
+                    if (customer.deliveryCount > 1) add("🔁 عميل متكرر (${customer.deliveryCount} مرات)")
+                    if (customer.hasSavedLocation) add("📍 الموقع جاهز")
+                }
+                Text(
+                    text = badges.joinToString("  •  "),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isDark) Color(0xFF86EFAC) else Color(0xFF15803D)
+                )
+            }
+
+            if (hasImportantOrder) {
+                val detailsLine = buildList {
+                    if (customer.orderNumber.isNotBlank()) add("تتبع: ${customer.orderNumber}")
+                    if (customer.orderPrice.isNotBlank()) add("سعر: ${customer.orderPrice}")
+                    if (customer.orderSource.isNotBlank()) add("مصدر: ${customer.orderSource}")
+                }.joinToString(" | ")
+                Text(
+                    text = "🚨 طلبية مهمة: $detailsLine",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isDark) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
+                )
+            }
+
             if (customer.areaName.isNotBlank()) {
                 Text(
                     text = "المنطقة: ${customer.areaName} (اتصالات المنطقة: ${customer.areaCallCount})",
@@ -1122,13 +1426,11 @@ private fun CustomerItemCard(
                 )
             }
 
-            customer.lastCallTimestamp?.let { ts ->
-                Text(
-                    text = "آخر اتصال: ${formatTime(ts)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = secondaryTextColor
-                )
-            }
+            Text(
+                text = "آخر اتصال: ${ContactsAndTimeHelper.formatRelativeCallTime(customer.lastCallTimestamp)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = secondaryTextColor
+            )
 
             if (customer.dispositionReason.isNotBlank()) {
                 Text(
@@ -1156,9 +1458,53 @@ private fun CustomerItemCard(
                 )
             }
 
+            // أزرار النسخ السريع (الرقم، التتبع، السطر المجمّع)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onCopyPhone,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    Text("نسخ الرقم", maxLines = 1, color = primaryTextColor)
+                }
+                if (customer.orderNumber.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = onCopyTracking,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        Text("نسخ التتبع", maxLines = 1, color = primaryTextColor)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onCopyCombined,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    Text("نسخ السطر", maxLines = 1, color = primaryTextColor)
+                }
+            }
+
+            if (isPreviousDay) {
+                Button(
+                    onClick = onPromoteToToday,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED))
+                ) {
+                    Text("ترحيل إلى اليوم (بدء عدّاد اليوم مع حفظ التاريخ)", color = Color.White)
+                }
+            }
+
             Spacer(modifier = Modifier.height(4.dp))
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onOrderDetailsClick,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+                ) {
+                    Text("تفاصيل الطلبية", maxLines = 1, color = Color(0xFFEF4444), fontWeight = FontWeight.Bold)
+                }
                 OutlinedButton(
                     onClick = onToggleUrgent,
                     modifier = Modifier.weight(1f),
@@ -1173,6 +1519,9 @@ private fun CustomerItemCard(
                 ) {
                     Text("منطقة", maxLines = 1, color = primaryTextColor)
                 }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = onMeetingClick,
                     modifier = Modifier.weight(1f),
@@ -1187,9 +1536,6 @@ private fun CustomerItemCard(
                 ) {
                     Text("ملاحظة", maxLines = 1, color = primaryTextColor)
                 }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = onVerbalCancel,
                     modifier = Modifier.weight(1f),
@@ -1197,6 +1543,9 @@ private fun CustomerItemCard(
                 ) {
                     Text("كنسل", maxLines = 1, color = primaryTextColor)
                 }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = onWaitingLocation,
                     modifier = Modifier.weight(1f),
@@ -1251,9 +1600,4 @@ private fun openWhatsApp(context: Context, phone: String, message: String) {
     val intent = Intent(Intent.ACTION_VIEW, uri)
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     context.startActivity(intent)
-}
-
-private fun formatTime(timestampMs: Long): String {
-    val sdf = SimpleDateFormat("hh:mm a", Locale.getDefault())
-    return sdf.format(Date(timestampMs))
 }
