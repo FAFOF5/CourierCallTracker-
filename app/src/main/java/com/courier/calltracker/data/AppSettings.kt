@@ -32,6 +32,9 @@ class AppSettingsStore(context: Context) {
     var ringAlertSeconds by mutableStateOf(prefs.getInt("ring_alert_seconds", 20).coerceIn(3, 120))
         private set
 
+    var overlayAutoCloseSeconds by mutableStateOf(prefs.getInt("overlay_auto_close_seconds", 20).coerceIn(5, 180))
+        private set
+
     var themeMode by mutableStateOf(
         runCatching {
             ThemeModeOption.valueOf(prefs.getString("theme_mode", ThemeModeOption.SYSTEM.name) ?: ThemeModeOption.SYSTEM.name)
@@ -57,7 +60,7 @@ class AppSettingsStore(context: Context) {
     var areas by mutableStateOf(loadStringList("custom_areas", listOf("حاكمة", "الدغارير", "مختارة", "أبو حجر", "إسكان رمادة")))
         private set
 
-    var meetingPlaces by mutableStateOf(loadStringList("meeting_places", listOf("الدغارير", "حكمي", "أبو حجر", "صامطة")))
+    var meetingPlaces by mutableStateOf(loadStringList("meeting_places", listOf("الدغارير", "حكمي", "أبو حجر", "صامطة", "المستودع")))
         private set
 
     var quickNotePresets by mutableStateOf(
@@ -103,6 +106,7 @@ class AppSettingsStore(context: Context) {
         newMaxAttempts: Int,
         newRetryDelayMinutes: Int,
         newRingAlertSeconds: Int,
+        newOverlayAutoCloseSeconds: Int,
         newThemeMode: ThemeModeOption,
         newOverlayEnabled: Boolean,
         newOverlaySizeMode: OverlaySizeMode,
@@ -111,11 +115,13 @@ class AppSettingsStore(context: Context) {
         val clampedAttempts = newMaxAttempts.coerceIn(1, 10)
         val clampedDelay = newRetryDelayMinutes.coerceAtLeast(1)
         val clampedRing = newRingAlertSeconds.coerceIn(3, 120)
+        val clampedAutoClose = newOverlayAutoCloseSeconds.coerceIn(5, 180)
         val cleanUnknown = newUnknownLabel.trim().ifBlank { "رقم جديد لم يتم الاتصال به" }
 
         maxAttempts = clampedAttempts
         retryDelayMinutes = clampedDelay
         ringAlertSeconds = clampedRing
+        overlayAutoCloseSeconds = clampedAutoClose
         themeMode = newThemeMode
         floatingOverlayEnabled = newOverlayEnabled
         overlaySizeMode = newOverlaySizeMode
@@ -125,6 +131,7 @@ class AppSettingsStore(context: Context) {
             .putInt("max_attempts", clampedAttempts)
             .putInt("retry_delay_minutes", clampedDelay)
             .putInt("ring_alert_seconds", clampedRing)
+            .putInt("overlay_auto_close_seconds", clampedAutoClose)
             .putString("theme_mode", newThemeMode.name)
             .putBoolean("floating_overlay_enabled", newOverlayEnabled)
             .putString("overlay_size_mode", newOverlaySizeMode.name)
@@ -174,4 +181,3 @@ class AppSettingsStore(context: Context) {
         editor.apply()
     }
 }
-
