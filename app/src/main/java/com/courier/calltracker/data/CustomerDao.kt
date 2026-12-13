@@ -30,4 +30,3 @@ interface CustomerDao {
     @Query("DELETE FROM customers")
     suspend fun clearAll()
 }
-
