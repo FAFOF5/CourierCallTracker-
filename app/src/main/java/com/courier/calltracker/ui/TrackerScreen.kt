@@ -126,7 +126,6 @@ fun TrackerScreen(
         else allCustomers.filter { it.dayKey == selectedDayKey }
     }
 
-    // حساب عدد الشحنات لكل رقم في اليوم لتنبيه تعدد الشحنات
     val shipmentsPerPhoneInDay = remember(dayCustomers) {
         val counts = HashMap<String, Int>()
         for (c in dayCustomers) {
@@ -384,7 +383,6 @@ fun TrackerScreen(
                 }
             }
 
-            // شريط يوم سابق نحيف ومضغوط لا يأخذ مساحة كبيرة
             if (selectedDayKey != todayKey && selectedDayKey != DAY_MODE_ALL) {
                 Row(
                     modifier = Modifier
@@ -753,7 +751,6 @@ fun TrackerScreen(
         }
     }
 
-    // نافذة تفاصيل الطلبية القابلة للتوسيع باللون الأحمر (رقم الطلبية، السعر، آخر 4 أرقام، مدفوع، المصدر)
     orderDetailsTarget?.let { target ->
         var expanded by remember(target.id) { mutableStateOf(true) }
         var orderNum by remember(target.id) { mutableStateOf(target.orderNumber) }
@@ -860,7 +857,6 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة "موعد محدد" / مستودع أو نقطة تسليم
     scheduleTarget?.let { target ->
         var customSlotText by remember(target.id) { mutableStateOf(target.scheduledLabel) }
         val presets = listOf(
@@ -947,7 +943,6 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة تعديل البطاقة بشكل مباشر وشامل
     editTarget?.let { target ->
         var phoneEdit by remember(target.id) { mutableStateOf(target.phoneNumber) }
         var nameEdit by remember(target.id) { mutableStateOf(target.contactName) }
@@ -1008,7 +1003,6 @@ fun TrackerScreen(
         )
     }
 
-    // نافذة إعادة تهيئة البطاقة (مسح الملاحظات والموقع والتفاصيل وإعادتها لحالة جديدة)
     resetCardTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { resetCardTarget = null },
@@ -1780,7 +1774,6 @@ private fun CustomerItemCard(
                 )
             }
 
-            // نسخ سريع + حفظ جهة اتصال + تعديل + إعادة تهيئة
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = onCopyPhone,
@@ -1874,139 +1867,3 @@ private fun CustomerItemCard(
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 ) {
                     Text(if (customer.isUrgent) "إلغاء عاجل" else "مستعجل", maxLines = 1, color = primaryTextColor)
-                }
-                OutlinedButton(
-                    onClick = onMeetingClick,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
-                ) {
-                    Text("يقابلني", maxLines = 1, color = primaryTextColor)
-                }
-                OutlinedButton(
-                    onClick = onNoteClick,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
-                ) {
-                    Text("ملاحظة", maxLines = 1, color = primaryTextColor)
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(
-                    onClick = onVerbalCancel,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
-                ) {
-                    Text("كنسل", maxLines = 1, color = primaryTextColor)
-                }
-                OutlinedButton(
-                    onClick = onWaitingLocation,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
-                ) {
-                    Text("بيرسل موقع", maxLines = 1, color = primaryTextColor)
-                }
-                OutlinedButton(
-                    onClick = onDelivered,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
-                ) {
-                    Text("تم التسليم", maxLines = 1, color = primaryTextColor)
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(
-                    onClick = onCall,
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1565C0))
-                ) {
-                    Text("اتصال", color = Color.White)
-                }
-                Button(
-                    onClick = onWhatsAppClick,
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
-                ) {
-                    Text("واتساب", color = Color.White)
-                }
-            }
-        }
-    }
-}
-
-private fun loadPhoneContactsMap(context: Context): Map<String, String> {
-    val result = HashMap<String, String>()
-    try {
-        val projection = arrayOf(
-            ContactsContract.CommonDataKinds.Phone.NUMBER,
-            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
-        )
-        context.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            projection,
-            null,
-            null,
-            null
-        )?.use { cursor ->
-            val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-            val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-            while (cursor.moveToNext()) {
-                val rawNum = if (numIdx >= 0) cursor.getString(numIdx) else null
-                val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
-                if (!rawNum.isNullOrBlank() && !name.isNullOrBlank()) {
-                    val norm = AppDatabase.normalizePhone(rawNum)
-                    val cleanName = name.trim()
-                    if (norm.isNotBlank() && !result.containsKey(norm)) {
-                        result[norm] = cleanName
-                    }
-                    val tail9 = norm.takeLast(9)
-                    if (tail9.length == 9 && !result.containsKey(tail9)) {
-                        result[tail9] = cleanName
-                    }
-                }
-            }
-        }
-    } catch (_: Exception) {
-    }
-    return result
-}
-
-private fun formatRelativeCallTimeText(timestampMs: Long?, nowMs: Long = System.currentTimeMillis()): String {
-    if (timestampMs == null || timestampMs <= 0L) return "لم يُتصل به بعد"
-    val diffMs = (nowMs - timestampMs).coerceAtLeast(0L)
-    val minutes = diffMs / 60_000L
-    val hours = diffMs / 3_600_000L
-    val days = diffMs / 86_400_000L
-
-    val exactTime = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(timestampMs))
-    val relative = when {
-        minutes < 1L -> "الآن"
-        minutes < 60L -> "قبل $minutes دقيقة"
-        hours < 24L -> "قبل $hours ساعة"
-        days == 1L -> "قبل يوم"
-        days == 2L -> "قبل يومين"
-        else -> "قبل $days أيام"
-    }
-    return "$relative ($exactTime)"
-}
-
-private fun dialNumber(context: Context, phone: String) {
-    val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$phone"))
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    context.startActivity(intent)
-}
-
-private fun openWhatsApp(context: Context, phone: String, message: String) {
-    val cleanDigits = phone.replace(Regex("[^0-9]"), "")
-    val intlNumber = when {
-        cleanDigits.startsWith("966") -> cleanDigits
-        cleanDigits.startsWith("05") && cleanDigits.length == 10 -> "966${cleanDigits.drop(1)}"
-        else -> cleanDigits
-    }
-    val encodedMsg = URLEncoder.encode(message, "UTF-8")
-    val uri = Uri.parse("https://wa.me/$intlNumber?text=$encodedMsg")
-    val intent = Intent(Intent.ACTION_VIEW, uri)
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    context.startActivity(intent)
-}
