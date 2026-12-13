@@ -31,6 +31,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -71,6 +72,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -78,12 +80,15 @@ private enum class MainSection(val title: String) {
     ALL("الكل"),
     AREAS("المناطق"),
     ATTEMPTS("محاولات لم يرد"),
+    SCHEDULED("موعد محدد"),
     WAITING_LOCATION("بانتظار الموقع"),
     MEETING("مقابلة"),
     VERBAL_CANCEL("كنسل شفهياً"),
     COMPLETED("مكتمل المحاولات"),
     DELIVERED("تم التسليم")
 }
+
+private const val DAY_MODE_ALL = "__ALL_DAYS__"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -117,7 +122,18 @@ fun TrackerScreen(
     }
 
     val dayCustomers = remember(allCustomers, selectedDayKey) {
-        allCustomers.filter { it.dayKey == selectedDayKey }
+        if (selectedDayKey == DAY_MODE_ALL) allCustomers
+        else allCustomers.filter { it.dayKey == selectedDayKey }
+    }
+
+    // حساب عدد الشحنات لكل رقم في اليوم لتنبيه تعدد الشحنات
+    val shipmentsPerPhoneInDay = remember(dayCustomers) {
+        val counts = HashMap<String, Int>()
+        for (c in dayCustomers) {
+            val key = c.phoneNumber.takeLast(9).ifBlank { c.phoneNumber }
+            counts[key] = (counts[key] ?: 0) + 1
+        }
+        counts
     }
 
     var selectedSection by remember { mutableStateOf(MainSection.ALL) }
@@ -133,6 +149,9 @@ fun TrackerScreen(
     var showConfirmResetDialog by remember { mutableStateOf(false) }
     var noteTarget by remember { mutableStateOf<CustomerEntity?>(null) }
     var meetingTarget by remember { mutableStateOf<CustomerEntity?>(null) }
+    var scheduleTarget by remember { mutableStateOf<CustomerEntity?>(null) }
+    var editTarget by remember { mutableStateOf<CustomerEntity?>(null) }
+    var resetCardTarget by remember { mutableStateOf<CustomerEntity?>(null) }
     var whatsappTarget by remember { mutableStateOf<CustomerEntity?>(null) }
     var areaAssignTarget by remember { mutableStateOf<CustomerEntity?>(null) }
     var orderDetailsTarget by remember { mutableStateOf<CustomerEntity?>(null) }
@@ -147,6 +166,22 @@ fun TrackerScreen(
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText(label, text))
         Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
+    }
+
+    fun savePhoneToContacts(customer: CustomerEntity) {
+        val intent = Intent(ContactsContract.Intents.Insert.ACTION_INSERT).apply {
+            type = ContactsContract.RawContacts.CONTENT_TYPE
+            putExtra(ContactsContract.Intents.Insert.PHONE, customer.phoneNumber)
+            if (customer.contactName.isNotBlank()) {
+                putExtra(ContactsContract.Intents.Insert.NAME, customer.contactName)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(context, "تعذر فتح شاشة جهات الاتصال", Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun refreshContactsAndCache() {
@@ -190,6 +225,15 @@ fun TrackerScreen(
 
     val attemptCustomers = remember(dayCustomers) {
         dayCustomers.filter { it.status == CustomerStatus.PENDING_RETRY }
+    }
+
+    val dueScheduledCount = remember(dayCustomers) {
+        val now = System.currentTimeMillis()
+        dayCustomers.count {
+            it.status == CustomerStatus.SCHEDULED_PICKUP &&
+                it.scheduledTimestamp != null &&
+                it.scheduledTimestamp <= now
+        }
     }
 
     val stalePendingCount = remember(dayCustomers) {
@@ -236,6 +280,7 @@ fun TrackerScreen(
                     attemptCustomers.filter { it.attemptsCount == selectedAttemptSubTab }
                 }
             }
+            MainSection.SCHEDULED -> dayCustomers.filter { it.status == CustomerStatus.SCHEDULED_PICKUP }
             MainSection.WAITING_LOCATION -> dayCustomers.filter { it.status == CustomerStatus.WAITING_LOCATION }
             MainSection.MEETING -> dayCustomers.filter { it.status == CustomerStatus.MEETING }
             MainSection.VERBAL_CANCEL -> dayCustomers.filter { it.status == CustomerStatus.VERBAL_CANCEL }
@@ -254,17 +299,19 @@ fun TrackerScreen(
                     item.quickNote.contains(q, ignoreCase = true) ||
                     item.areaName.contains(q, ignoreCase = true) ||
                     item.meetingPlace.contains(q, ignoreCase = true) ||
+                    item.scheduledLabel.contains(q, ignoreCase = true) ||
                     item.orderNumber.contains(q, ignoreCase = true) ||
+                    item.last4Digits.contains(q, ignoreCase = true) ||
                     item.orderSource.contains(q, ignoreCase = true) ||
                     item.dispositionReason.contains(q, ignoreCase = true) ||
                     (q.contains("مستعجل") && item.isUrgent) ||
-                    (q.contains("متكرر") && item.deliveryCount > 1)
+                    (q.contains("متكرر") && item.deliveryCount > 1) ||
+                    (q.contains("مدفوع") && item.isPaid)
                 val fMatch = focusedCustomerId == null || item.id == focusedCustomerId || selectedSection != MainSection.ATTEMPTS
                 qMatch && fMatch
             }
             .sortedWith(
-                compareByDescending<CustomerEntity> { it.hasImportantOrderDetails() }
-                    .thenByDescending { it.isUrgent }
+                compareByDescending<CustomerEntity> { it.isUrgent }
                     .thenByDescending { it.updatedAt }
             )
             .toList()
@@ -316,11 +363,16 @@ fun TrackerScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            val dayTabs = listOf(todayKey, DAY_MODE_ALL) + previousDays
             ScrollableTabRow(
-                selectedTabIndex = (listOf(todayKey) + previousDays).indexOf(selectedDayKey).coerceAtLeast(0)
+                selectedTabIndex = dayTabs.indexOf(selectedDayKey).coerceAtLeast(0)
             ) {
-                (listOf(todayKey) + previousDays).forEach { key ->
-                    val label = if (key == todayKey) "اليوم ($key)" else "سجل $key"
+                dayTabs.forEach { key ->
+                    val label = when (key) {
+                        todayKey -> "اليوم ($key)"
+                        DAY_MODE_ALL -> "كل الأيام"
+                        else -> "سجل $key"
+                    }
                     Tab(
                         selected = selectedDayKey == key,
                         onClick = {
@@ -332,43 +384,42 @@ fun TrackerScreen(
                 }
             }
 
-            if (selectedDayKey != todayKey) {
-                Card(
+            // شريط يوم سابق نحيف ومضغوط لا يأخذ مساحة كبيرة
+            if (selectedDayKey != todayKey && selectedDayKey != DAY_MODE_ALL) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A8A))
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Text(
+                        text = "سجل يوم: $selectedDayKey",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF38BDF8)
+                    )
+                    TextButton(
+                        onClick = { selectedDayKey = todayKey },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                     ) {
-                        Text(
-                            text = "أنت تستعرض سجل يوم سابق: $selectedDayKey",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Button(onClick = { selectedDayKey = todayKey }) {
-                            Text("العودة لليوم")
-                        }
+                        Text("العودة لليوم", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
 
-            if (stalePendingCount > 0 || (selectedSection == MainSection.AREAS && remainingInAreaCount > 0)) {
+            if (dueScheduledCount > 0 || stalePendingCount > 0 || (selectedSection == MainSection.AREAS && remainingInAreaCount > 0)) {
                 val alertParts = buildList {
-                    if (stalePendingCount > 0) add("⏰ $stalePendingCount معلق (موقع/مقابلة) تجاوز 30 دقيقة")
+                    if (dueScheduledCount > 0) add("🔔 حان وقت $dueScheduledCount موعد محدد")
+                    if (stalePendingCount > 0) add("⏰ $stalePendingCount معلق (موقع/مقابلة)")
                     if (selectedSection == MainSection.AREAS && remainingInAreaCount > 0) {
-                        add("📍 متبقي في $activeAreaName: $remainingInAreaCount رقم (لم يتصل به / محاولة 1)")
+                        add("📍 متبقي في $activeAreaName: $remainingInAreaCount")
                     }
                 }
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 3.dp),
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
                     colors = CardDefaults.cardColors(containerColor = Color(0xFF78350F))
                 ) {
                     Text(
@@ -376,7 +427,7 @@ fun TrackerScreen(
                         color = Color(0xFFFEF3C7),
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
             }
@@ -446,6 +497,7 @@ fun TrackerScreen(
                         MainSection.ALL -> dayCustomers.size
                         MainSection.AREAS -> dayCustomers.count { it.areaName.isNotBlank() }
                         MainSection.ATTEMPTS -> attemptCustomers.size
+                        MainSection.SCHEDULED -> dayCustomers.count { it.status == CustomerStatus.SCHEDULED_PICKUP }
                         MainSection.WAITING_LOCATION -> dayCustomers.count { it.status == CustomerStatus.WAITING_LOCATION }
                         MainSection.MEETING -> dayCustomers.count { it.status == CustomerStatus.MEETING }
                         MainSection.VERBAL_CANCEL -> dayCustomers.count { it.status == CustomerStatus.VERBAL_CANCEL }
@@ -582,9 +634,13 @@ fun TrackerScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(currentTabCustomers, key = { it.id }) { customer ->
+                    val phoneKey = customer.phoneNumber.takeLast(9).ifBlank { customer.phoneNumber }
+                    val dayShipmentCount = shipmentsPerPhoneInDay[phoneKey] ?: 1
+
                     CustomerItemCard(
                         customer = customer,
                         maxAttempts = settings.maxAttempts,
+                        dayShipmentCount = dayShipmentCount,
                         isPreviousDay = customer.dayKey != todayKey,
                         onPromoteToToday = {
                             scope.launch {
@@ -602,14 +658,20 @@ fun TrackerScreen(
                                 Toast.makeText(context, "تم ترحيل الرقم لليوم وبدء العداد", Toast.LENGTH_SHORT).show()
                             }
                         },
+                        onSaveContact = { savePhoneToContacts(customer) },
+                        onEditCard = { editTarget = customer },
+                        onResetCard = { resetCardTarget = customer },
                         onCopyPhone = { copyText("رقم الجوال", customer.phoneNumber) },
                         onCopyTracking = { copyText("رقم التتبع", customer.orderNumber) },
                         onCopyCombined = {
                             val line = listOfNotNull(
                                 customer.phoneNumber.takeIf { it.isNotBlank() },
+                                customer.contactName.takeIf { it.isNotBlank() },
                                 customer.areaName.takeIf { it.isNotBlank() }?.let { "منطقة: $it" },
                                 customer.orderNumber.takeIf { it.isNotBlank() }?.let { "تتبع: $it" },
                                 customer.orderPrice.takeIf { it.isNotBlank() }?.let { "سعر: $it" },
+                                customer.last4Digits.takeIf { it.isNotBlank() }?.let { "آخر 4: $it" },
+                                if (customer.isPaid) "مدفوع" else null,
                                 customer.quickNote.takeIf { it.isNotBlank() }
                             ).joinToString(" | ")
                             copyText("السطر الكامل", line)
@@ -642,6 +704,7 @@ fun TrackerScreen(
                         },
                         onAreaClick = { areaAssignTarget = customer },
                         onMeetingClick = { meetingTarget = customer },
+                        onScheduleClick = { scheduleTarget = customer },
                         onNoteClick = { noteTarget = customer },
                         onOrderDetailsClick = { orderDetailsTarget = customer },
                         onVerbalCancel = {
@@ -690,10 +753,13 @@ fun TrackerScreen(
         }
     }
 
+    // نافذة تفاصيل الطلبية القابلة للتوسيع باللون الأحمر (رقم الطلبية، السعر، آخر 4 أرقام، مدفوع، المصدر)
     orderDetailsTarget?.let { target ->
         var expanded by remember(target.id) { mutableStateOf(true) }
         var orderNum by remember(target.id) { mutableStateOf(target.orderNumber) }
         var orderPrice by remember(target.id) { mutableStateOf(target.orderPrice) }
+        var last4 by remember(target.id) { mutableStateOf(target.last4Digits) }
+        var paidState by remember(target.id) { mutableStateOf(target.isPaid) }
         var orderSource by remember(target.id) { mutableStateOf(target.orderSource) }
         val sources = listOf("شي إن", "تيمو", "متاجر أخرى")
 
@@ -702,13 +768,16 @@ fun TrackerScreen(
             containerColor = Color(0xFF450A0A),
             title = {
                 Text(
-                    "🚨 تفاصيل الطلبية: ${target.phoneNumber}",
+                    "تفاصيل الطلبية: ${target.phoneNumber}",
                     color = Color.White,
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedButton(
                         onClick = { expanded = !expanded },
                         modifier = Modifier.fillMaxWidth()
@@ -723,16 +792,32 @@ fun TrackerScreen(
                         OutlinedTextField(
                             value = orderNum,
                             onValueChange = { orderNum = it },
-                            label = { Text("رقم التتبع / الطلبية", color = Color(0xFFFECACA)) },
+                            label = { Text("رقم الطلبية / التتبع", color = Color(0xFFFECACA)) },
                             singleLine = true
                         )
-                        OutlinedTextField(
-                            value = orderPrice,
-                            onValueChange = { orderPrice = it },
-                            label = { Text("السعر", color = Color(0xFFFECACA)) },
-                            singleLine = true
-                        )
-                        Text("مصدر الطلبية:", color = Color.White, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = orderPrice,
+                                onValueChange = { orderPrice = it },
+                                modifier = Modifier.weight(1f),
+                                label = { Text("السعر", color = Color(0xFFFECACA)) },
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = last4,
+                                onValueChange = { last4 = it.filter { ch -> ch.isDigit() }.take(4) },
+                                modifier = Modifier.weight(1f),
+                                label = { Text("آخر 4 أرقام", color = Color(0xFFFECACA)) },
+                                singleLine = true
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(checked = paidState, onCheckedChange = { paidState = it })
+                            Text("مدفوع", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                        Text("مصدر الطلب:", color = Color.White, fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             sources.forEach { src ->
                                 FilterChip(
@@ -752,6 +837,8 @@ fun TrackerScreen(
                             val updated = target.copy(
                                 orderNumber = orderNum.trim(),
                                 orderPrice = orderPrice.trim(),
+                                last4Digits = last4.trim(),
+                                isPaid = paidState,
                                 orderSource = orderSource.trim(),
                                 updatedAt = System.currentTimeMillis()
                             )
@@ -769,6 +856,200 @@ fun TrackerScreen(
                 TextButton(onClick = { orderDetailsTarget = null }) {
                     Text("إغلاق", color = Color.White)
                 }
+            }
+        )
+    }
+
+    // نافذة "موعد محدد" / مستودع أو نقطة تسليم
+    scheduleTarget?.let { target ->
+        var customSlotText by remember(target.id) { mutableStateOf(target.scheduledLabel) }
+        val presets = listOf(
+            "العصر (4:00 م)" to 16 * 60,
+            "المغرب (6:00 م)" to 18 * 60,
+            "بعد ساعتين" to -2,
+            "استلام من المستودع" to 0,
+            "نقطة تسليم" to 0
+        )
+
+        AlertDialog(
+            onDismissRequest = { scheduleTarget = null },
+            title = { Text("موعد محدد / نقطة تسليم: ${target.phoneNumber}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    presets.forEach { (label, code) ->
+                        OutlinedButton(
+                            onClick = {
+                                val now = System.currentTimeMillis()
+                                val targetTime = when (code) {
+                                    -2 -> now + 2 * 3_600_000L
+                                    0 -> now
+                                    else -> {
+                                        val cal = Calendar.getInstance().apply {
+                                            set(Calendar.HOUR_OF_DAY, code / 60)
+                                            set(Calendar.MINUTE, code % 60)
+                                            set(Calendar.SECOND, 0)
+                                        }
+                                        cal.timeInMillis
+                                    }
+                                }
+                                scope.launch {
+                                    val updated = target.copy(
+                                        status = CustomerStatus.SCHEDULED_PICKUP,
+                                        scheduledLabel = label,
+                                        scheduledTimestamp = targetTime,
+                                        quickNote = label,
+                                        nextRetryTimestamp = null,
+                                        updatedAt = now
+                                    )
+                                    dao.update(updated)
+                                    AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
+                                }
+                                scheduleTarget = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(label)
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = customSlotText,
+                        onValueChange = { customSlotText = it },
+                        label = { Text("أو اكتب وقتاً / نقطة تسليم مخصصة") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val label = customSlotText.trim().ifBlank { "موعد محدد" }
+                    val now = System.currentTimeMillis()
+                    scope.launch {
+                        val updated = target.copy(
+                            status = CustomerStatus.SCHEDULED_PICKUP,
+                            scheduledLabel = label,
+                            scheduledTimestamp = now + 60 * 60_000L,
+                            quickNote = label,
+                            nextRetryTimestamp = null,
+                            updatedAt = now
+                        )
+                        dao.update(updated)
+                        AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
+                    }
+                    scheduleTarget = null
+                }) {
+                    Text("حفظ الموعد")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { scheduleTarget = null }) { Text("إلغاء") }
+            }
+        )
+    }
+
+    // نافذة تعديل البطاقة بشكل مباشر وشامل
+    editTarget?.let { target ->
+        var phoneEdit by remember(target.id) { mutableStateOf(target.phoneNumber) }
+        var nameEdit by remember(target.id) { mutableStateOf(target.contactName) }
+        var areaEdit by remember(target.id) { mutableStateOf(target.areaName) }
+        var noteEdit by remember(target.id) { mutableStateOf(target.quickNote) }
+        var orderEdit by remember(target.id) { mutableStateOf(target.orderNumber) }
+        var priceEdit by remember(target.id) { mutableStateOf(target.orderPrice) }
+        var last4Edit by remember(target.id) { mutableStateOf(target.last4Digits) }
+        var paidEdit by remember(target.id) { mutableStateOf(target.isPaid) }
+
+        AlertDialog(
+            onDismissRequest = { editTarget = null },
+            title = { Text("تعديل بيانات البطاقة") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(value = phoneEdit, onValueChange = { phoneEdit = it }, label = { Text("الرقم") }, singleLine = true)
+                    OutlinedTextField(value = nameEdit, onValueChange = { nameEdit = it }, label = { Text("الاسم") }, singleLine = true)
+                    OutlinedTextField(value = areaEdit, onValueChange = { areaEdit = it }, label = { Text("المنطقة") }, singleLine = true)
+                    OutlinedTextField(value = orderEdit, onValueChange = { orderEdit = it }, label = { Text("رقم الطلبية / التتبع") }, singleLine = true)
+                    OutlinedTextField(value = priceEdit, onValueChange = { priceEdit = it }, label = { Text("السعر") }, singleLine = true)
+                    OutlinedTextField(value = last4Edit, onValueChange = { last4Edit = it }, label = { Text("آخر 4 أرقام") }, singleLine = true)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = paidEdit, onCheckedChange = { paidEdit = it })
+                        Text("مدفوع")
+                    }
+                    OutlinedTextField(value = noteEdit, onValueChange = { noteEdit = it }, label = { Text("الملاحظة") })
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val normPhone = AppDatabase.normalizePhone(phoneEdit).ifBlank { target.phoneNumber }
+                    scope.launch {
+                        val updated = target.copy(
+                            phoneNumber = normPhone,
+                            contactName = nameEdit.trim(),
+                            areaName = areaEdit.trim(),
+                            orderNumber = orderEdit.trim(),
+                            orderPrice = priceEdit.trim(),
+                            last4Digits = last4Edit.trim(),
+                            isPaid = paidEdit,
+                            quickNote = noteEdit.trim(),
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        dao.update(updated)
+                        AppDatabase.fastMemoryCache[updated.phoneNumber] = updated
+                    }
+                    editTarget = null
+                }) {
+                    Text("حفظ التعديل")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editTarget = null }) { Text("إلغاء") }
+            }
+        )
+    }
+
+    // نافذة إعادة تهيئة البطاقة (مسح الملاحظات والموقع والتفاصيل وإعادتها لحالة جديدة)
+    resetCardTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { resetCardTarget = null },
+            title = { Text("إعادة تهيئة البطاقة") },
+            text = { Text("هل تريد مسح الملاحظات والموقع المحفوظ وتفاصيل الطلبية للرقم ${target.phoneNumber} وإعادته كبطاقة جديدة؟") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val resetObj = target.copy(
+                                attemptsCount = 0,
+                                areaCallCount = 0,
+                                status = CustomerStatus.PENDING_RETRY,
+                                isUrgent = false,
+                                meetingPlace = "",
+                                scheduledLabel = "",
+                                scheduledTimestamp = null,
+                                dispositionReason = "",
+                                quickNote = "",
+                                orderNumber = "",
+                                orderPrice = "",
+                                last4Digits = "",
+                                isPaid = false,
+                                orderSource = "",
+                                hasSavedLocation = false,
+                                nextRetryTimestamp = null,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            dao.update(resetObj)
+                            AppDatabase.fastMemoryCache[resetObj.phoneNumber] = resetObj
+                        }
+                        resetCardTarget = null
+                        Toast.makeText(context, "تمت إعادة تهيئة البطاقة", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828))
+                ) {
+                    Text("إعادة تهيئة", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { resetCardTarget = null }) { Text("إلغاء") }
             }
         )
     }
@@ -793,33 +1074,41 @@ fun TrackerScreen(
                     val tokens = rawText.split(Regex("[^+0-9]+"))
                         .map { AppDatabase.normalizePhone(it.trim()) }
                         .filter { it.length >= 7 }
-                        .distinct()
 
                     scope.launch {
                         val contactsMap: Map<String, String> = withContext(Dispatchers.IO) {
                             loadPhoneContactsMap(context)
                         }
-                        val existingTodaySet = dao.getAllOnce()
+                        val allRows = dao.getAllOnce()
+                        val todayRowsByTail = allRows
                             .filter { it.dayKey == todayKey }
-                            .map { it.phoneNumber }
-                            .toHashSet()
+                            .groupBy { it.phoneNumber.takeLast(9) }
+
                         tokens.forEach { num ->
-                            if (!existingTodaySet.contains(num)) {
-                                val matchedName: String = contactsMap[num]
-                                    ?: contactsMap[num.takeLast(9)]
-                                    ?: ""
-                                val entity = CustomerEntity(
-                                    phoneNumber = num,
-                                    contactName = matchedName,
-                                    dayKey = todayKey,
-                                    attemptsCount = 0,
-                                    maxAttempts = settings.maxAttempts,
-                                    status = CustomerStatus.PENDING_RETRY,
-                                    quickNote = "جاهز للاتصال"
-                                )
-                                val id = dao.insert(entity)
-                                AppDatabase.fastMemoryCache[num] = entity.copy(id = id)
+                            val tail = num.takeLast(9)
+                            val matchedName: String = contactsMap[num] ?: contactsMap[tail] ?: ""
+                            val prevHistory = allRows.firstOrNull { it.phoneNumber.takeLast(9) == tail }
+                            val existingCount = todayRowsByTail[tail]?.size ?: 0
+                            val multiNote = if (existingCount >= 1) {
+                                "لهذا العميل ${existingCount + 1} شحنات اليوم"
+                            } else {
+                                "جاهز للاتصال"
                             }
+
+                            val entity = CustomerEntity(
+                                phoneNumber = num,
+                                contactName = matchedName.ifBlank { prevHistory?.contactName.orEmpty() },
+                                dayKey = todayKey,
+                                attemptsCount = 0,
+                                maxAttempts = settings.maxAttempts,
+                                status = CustomerStatus.PENDING_RETRY,
+                                areaName = prevHistory?.areaName.orEmpty(),
+                                deliveryCount = prevHistory?.deliveryCount ?: 0,
+                                hasSavedLocation = prevHistory?.hasSavedLocation ?: false,
+                                quickNote = multiNote
+                            )
+                            val id = dao.insert(entity)
+                            AppDatabase.fastMemoryCache[num] = entity.copy(id = id)
                         }
                         Toast.makeText(context, "تمت إضافة ${tokens.size} رقم", Toast.LENGTH_SHORT).show()
                     }
@@ -1066,6 +1355,7 @@ fun TrackerScreen(
             appendLine("ملخص ($selectedDayKey):")
             appendLine("إجمالي العملاء: ${dayCustomers.size}")
             appendLine("عملاء متكررون: ${dayCustomers.count { it.deliveryCount > 1 }}")
+            appendLine("موعد محدد: ${dayCustomers.count { it.status == CustomerStatus.SCHEDULED_PICKUP }}")
             appendLine("تم التسليم: ${dayCustomers.count { it.status == CustomerStatus.DELIVERED }}")
             appendLine("بانتظار الموقع: ${dayCustomers.count { it.status == CustomerStatus.WAITING_LOCATION }}")
             appendLine("مقابلة: ${dayCustomers.count { it.status == CustomerStatus.MEETING }}")
@@ -1139,6 +1429,7 @@ fun TrackerScreen(
         var attemptsInput by remember { mutableStateOf(settings.maxAttempts.toString()) }
         var delayMinutesInput by remember { mutableStateOf(settings.retryDelayMinutes.toString()) }
         var ringSecInput by remember { mutableStateOf(settings.ringAlertSeconds.toString()) }
+        var autoCloseSecInput by remember { mutableStateOf(settings.overlayAutoCloseSeconds.toString()) }
         var themeChoice by remember { mutableStateOf(settings.themeMode) }
         var overlayChoice by remember { mutableStateOf(settings.floatingOverlayEnabled) }
         var overlaySizeChoice by remember { mutableStateOf(settings.overlaySizeMode) }
@@ -1191,6 +1482,13 @@ fun TrackerScreen(
                         value = ringSecInput,
                         onValueChange = { ringSecInput = it.filter { ch -> ch.isDigit() } },
                         label = { Text("مؤقت الرنين قبل التنبيه (بالثواني)") },
+                        singleLine = true
+                    )
+
+                    OutlinedTextField(
+                        value = autoCloseSecInput,
+                        onValueChange = { autoCloseSecInput = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("إغلاق النافذة العائمة تلقائياً بعد المكالمة (بالثواني - افتراضي 20)") },
                         singleLine = true
                     )
 
@@ -1292,11 +1590,13 @@ fun TrackerScreen(
                     val parsedAttempts = attemptsInput.toIntOrNull() ?: settings.maxAttempts
                     val parsedDelay = delayMinutesInput.toIntOrNull() ?: settings.retryDelayMinutes
                     val parsedRing = ringSecInput.toIntOrNull() ?: settings.ringAlertSeconds
+                    val parsedAutoClose = autoCloseSecInput.toIntOrNull() ?: settings.overlayAutoCloseSeconds
 
                     settings.updateGeneralSettings(
                         newMaxAttempts = parsedAttempts,
                         newRetryDelayMinutes = parsedDelay,
                         newRingAlertSeconds = parsedRing,
+                        newOverlayAutoCloseSeconds = parsedAutoClose,
                         newThemeMode = themeChoice,
                         newOverlayEnabled = overlayChoice,
                         newOverlaySizeMode = overlaySizeChoice,
@@ -1325,8 +1625,12 @@ fun TrackerScreen(
 private fun CustomerItemCard(
     customer: CustomerEntity,
     maxAttempts: Int,
+    dayShipmentCount: Int,
     isPreviousDay: Boolean,
     onPromoteToToday: () -> Unit,
+    onSaveContact: () -> Unit,
+    onEditCard: () -> Unit,
+    onResetCard: () -> Unit,
     onCopyPhone: () -> Unit,
     onCopyTracking: () -> Unit,
     onCopyCombined: () -> Unit,
@@ -1335,6 +1639,7 @@ private fun CustomerItemCard(
     onToggleUrgent: () -> Unit,
     onAreaClick: () -> Unit,
     onMeetingClick: () -> Unit,
+    onScheduleClick: () -> Unit,
     onNoteClick: () -> Unit,
     onOrderDetailsClick: () -> Unit,
     onVerbalCancel: () -> Unit,
@@ -1344,12 +1649,11 @@ private fun CustomerItemCard(
     val isDark = isSystemInDarkTheme()
     val hasImportantOrder = customer.hasImportantOrderDetails()
 
-    val bgColor = if (hasImportantOrder) {
-        if (isDark) Color(0xFF5A151A) else Color(0xFFFEE2E2)
-    } else if (isDark) {
+    val bgColor = if (isDark) {
         when {
             customer.isUrgent -> Color(0xFF4C1D24)
             customer.status == CustomerStatus.MEETING -> Color(0xFF133B3A)
+            customer.status == CustomerStatus.SCHEDULED_PICKUP -> Color(0xFF2D2548)
             customer.status == CustomerStatus.VERBAL_CANCEL -> Color(0xFF3F1D24)
             customer.status == CustomerStatus.WAITING_LOCATION -> Color(0xFF3E3117)
             customer.status == CustomerStatus.DELIVERED -> Color(0xFF163826)
@@ -1359,6 +1663,7 @@ private fun CustomerItemCard(
         when {
             customer.isUrgent -> Color(0xFFFFCDD2)
             customer.status == CustomerStatus.MEETING -> Color(0xFFE0F2F1)
+            customer.status == CustomerStatus.SCHEDULED_PICKUP -> Color(0xFFEDE9FE)
             customer.status == CustomerStatus.VERBAL_CANCEL -> Color(0xFFFFEBEE)
             customer.status == CustomerStatus.WAITING_LOCATION -> Color(0xFFFFF8E1)
             customer.status == CustomerStatus.DELIVERED -> Color(0xFFE8F5E9)
@@ -1366,7 +1671,7 @@ private fun CustomerItemCard(
         }
     }
 
-    val border = if (hasImportantOrder) BorderStroke(2.dp, Color(0xFFDC2626)) else null
+    val border = if (customer.isUrgent) BorderStroke(1.5.dp, Color(0xFFDC2626)) else null
     val primaryTextColor = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
     val secondaryTextColor = if (isDark) Color(0xFFE2E8F0) else Color(0xFF334155)
 
@@ -1395,8 +1700,9 @@ private fun CustomerItemCard(
                 )
             }
 
-            if (customer.deliveryCount > 1 || customer.hasSavedLocation) {
+            if (dayShipmentCount > 1 || customer.deliveryCount > 1 || customer.hasSavedLocation) {
                 val badges = buildList {
+                    if (dayShipmentCount > 1) add("📦 لهذا العميل $dayShipmentCount شحنات اليوم")
                     if (customer.deliveryCount > 1) add("🔁 عميل متكرر (${customer.deliveryCount} مرات)")
                     if (customer.hasSavedLocation) add("📍 الموقع جاهز")
                 }
@@ -1410,15 +1716,26 @@ private fun CustomerItemCard(
 
             if (hasImportantOrder) {
                 val detailsLine = buildList {
-                    if (customer.orderNumber.isNotBlank()) add("تتبع: ${customer.orderNumber}")
+                    if (customer.orderNumber.isNotBlank()) add("طلبية/تتبع: ${customer.orderNumber}")
                     if (customer.orderPrice.isNotBlank()) add("سعر: ${customer.orderPrice}")
+                    if (customer.last4Digits.isNotBlank()) add("آخر 4: ${customer.last4Digits}")
+                    if (customer.isPaid) add("مدفوع ✓")
                     if (customer.orderSource.isNotBlank()) add("مصدر: ${customer.orderSource}")
                 }.joinToString(" | ")
                 Text(
-                    text = "🚨 طلبية مهمة: $detailsLine",
+                    text = "تفاصيل الطلبية: $detailsLine",
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Bold,
-                    color = if (isDark) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
+                    color = if (isDark) Color(0xFFF87171) else Color(0xFFDC2626)
+                )
+            }
+
+            if (customer.scheduledLabel.isNotBlank()) {
+                Text(
+                    text = "موعد محدد: ${customer.scheduledLabel}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isDark) Color(0xFFC4B5FD) else Color(0xFF5B21B6)
                 )
             }
 
@@ -1463,6 +1780,7 @@ private fun CustomerItemCard(
                 )
             }
 
+            // نسخ سريع + حفظ جهة اتصال + تعديل + إعادة تهيئة
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = onCopyPhone,
@@ -1489,6 +1807,30 @@ private fun CustomerItemCard(
                 }
             }
 
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onSaveContact,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    Text("حفظ جهة اتصال", maxLines = 1, color = primaryTextColor)
+                }
+                OutlinedButton(
+                    onClick = onEditCard,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    Text("تعديل", maxLines = 1, color = primaryTextColor)
+                }
+                OutlinedButton(
+                    onClick = onResetCard,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    Text("إعادة تهيئة", maxLines = 1, color = Color(0xFFEF4444))
+                }
+            }
+
             if (isPreviousDay) {
                 Button(
                     onClick = onPromoteToToday,
@@ -1510,11 +1852,11 @@ private fun CustomerItemCard(
                     Text("تفاصيل الطلبية", maxLines = 1, color = Color(0xFFEF4444), fontWeight = FontWeight.Bold)
                 }
                 OutlinedButton(
-                    onClick = onToggleUrgent,
+                    onClick = onScheduleClick,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 ) {
-                    Text(if (customer.isUrgent) "إلغاء عاجل" else "مستعجل", maxLines = 1, color = primaryTextColor)
+                    Text("موعد محدد", maxLines = 1, color = primaryTextColor)
                 }
                 OutlinedButton(
                     onClick = onAreaClick,
@@ -1526,6 +1868,13 @@ private fun CustomerItemCard(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onToggleUrgent,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+                ) {
+                    Text(if (customer.isUrgent) "إلغاء عاجل" else "مستعجل", maxLines = 1, color = primaryTextColor)
+                }
                 OutlinedButton(
                     onClick = onMeetingClick,
                     modifier = Modifier.weight(1f),
@@ -1540,6 +1889,9 @@ private fun CustomerItemCard(
                 ) {
                     Text("ملاحظة", maxLines = 1, color = primaryTextColor)
                 }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = onVerbalCancel,
                     modifier = Modifier.weight(1f),
@@ -1547,9 +1899,6 @@ private fun CustomerItemCard(
                 ) {
                     Text("كنسل", maxLines = 1, color = primaryTextColor)
                 }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = onWaitingLocation,
                     modifier = Modifier.weight(1f),
