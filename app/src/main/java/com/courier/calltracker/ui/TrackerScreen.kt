@@ -168,7 +168,7 @@ fun TrackerScreen(
     }
 
     fun savePhoneToContacts(customer: CustomerEntity) {
-        val intent = Intent(ContactsContract.Intents.Insert.ACTION_INSERT).apply {
+        val intent = Intent(Intent.ACTION_INSERT).apply {
             type = ContactsContract.RawContacts.CONTENT_TYPE
             putExtra(ContactsContract.Intents.Insert.PHONE, customer.phoneNumber)
             if (customer.contactName.isNotBlank()) {
