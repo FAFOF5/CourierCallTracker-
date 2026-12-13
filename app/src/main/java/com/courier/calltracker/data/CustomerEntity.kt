@@ -10,6 +10,7 @@ object CustomerStatus {
     const val PENDING_RETRY = "PENDING_RETRY"
     const val WAITING_LOCATION = "WAITING_LOCATION"
     const val MEETING = "MEETING"
+    const val SCHEDULED_PICKUP = "SCHEDULED_PICKUP" // موعد محدد / مستودع أو نقطة تسليم
     const val VERBAL_CANCEL = "VERBAL_CANCEL"
     const val COMPLETED_3X = "COMPLETED_3X"
     const val DELIVERED = "DELIVERED"
@@ -28,10 +29,14 @@ data class CustomerEntity(
     val areaName: String = "",
     val areaCallCount: Int = 0,
     val meetingPlace: String = "",
+    val scheduledLabel: String = "",
+    val scheduledTimestamp: Long? = null,
     val dispositionReason: String = "",
     val quickNote: String = "",
     val orderNumber: String = "",
     val orderPrice: String = "",
+    val last4Digits: String = "",
+    val isPaid: Boolean = false,
     val orderSource: String = "",
     val deliveryCount: Int = 0,
     val hasSavedLocation: Boolean = false,
@@ -41,7 +46,11 @@ data class CustomerEntity(
     val updatedAt: Long = System.currentTimeMillis()
 ) {
     fun hasImportantOrderDetails(): Boolean {
-        return orderNumber.isNotBlank() || orderPrice.isNotBlank() || orderSource.isNotBlank()
+        return orderNumber.isNotBlank() ||
+            orderPrice.isNotBlank() ||
+            last4Digits.isNotBlank() ||
+            orderSource.isNotBlank() ||
+            isPaid
     }
 
     companion object {
