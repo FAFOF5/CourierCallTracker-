@@ -13,6 +13,7 @@ import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.courier.calltracker.data.AppDatabase
 import com.courier.calltracker.data.AppSettingsStore
+import com.courier.calltracker.data.CustomerDao
 import com.courier.calltracker.data.CustomerEntity
 import com.courier.calltracker.data.CustomerStatus
 import com.courier.calltracker.service.FloatingOverlayService
@@ -68,10 +69,18 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                 }
                 context.startService(stopIntent)
 
+                if (settings.floatingOverlayEnabled) {
+                    val autoCloseIntent = Intent(context, FloatingOverlayService::class.java).apply {
+                        action = FloatingOverlayService.ACTION_SCHEDULE_AUTO_CLOSE
+                        putExtra(FloatingOverlayService.EXTRA_AUTO_CLOSE_SEC, settings.overlayAutoCloseSeconds)
+                    }
+                    context.startService(autoCloseIntent)
+                }
+
                 val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        delay(1000L)
+                        delay(1100L)
                         processLastCall(context)
                     } finally {
                         pendingResult.finish()
@@ -113,7 +122,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
     }
 
     private suspend fun findMatchingCustomer(
-        dao: com.courier.calltracker.data.CustomerDao,
+        dao: CustomerDao,
         normalizedPhone: String
     ): CustomerEntity? {
         AppDatabase.fastMemoryCache[normalizedPhone]?.let { return it }
@@ -136,6 +145,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
         val settings = AppSettingsStore(context)
         val configuredMax = settings.maxAttempts
         val delayMs = settings.retryDelayMinutes * 60_000L
+        val todayKey = CustomerEntity.formatDayKey(System.currentTimeMillis())
 
         val projection = arrayOf(
             CallLog.Calls.NUMBER,
@@ -171,6 +181,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                 if (answered) {
                     val inserted = CustomerEntity(
                         phoneNumber = cleanNumber,
+                        dayKey = todayKey,
                         attemptsCount = 1,
                         maxAttempts = configuredMax,
                         status = CustomerStatus.WAITING_LOCATION,
@@ -181,13 +192,13 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                         updatedAt = System.currentTimeMillis()
                     )
                     val id = dao.insert(inserted)
-                    val saved = inserted.copy(id = id)
-                    AppDatabase.fastMemoryCache[cleanNumber] = saved
+                    AppDatabase.fastMemoryCache[cleanNumber] = inserted.copy(id = id)
                 } else {
                     val reachedMax = 1 >= configuredMax
                     val nextTime = if (reachedMax) null else callDate + delayMs
                     val inserted = CustomerEntity(
                         phoneNumber = cleanNumber,
+                        dayKey = todayKey,
                         attemptsCount = 1,
                         maxAttempts = configuredMax,
                         status = if (reachedMax) CustomerStatus.COMPLETED_3X else CustomerStatus.PENDING_RETRY,
@@ -197,8 +208,7 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
                         updatedAt = System.currentTimeMillis()
                     )
                     val newId = dao.insert(inserted)
-                    val saved = inserted.copy(id = newId)
-                    AppDatabase.fastMemoryCache[cleanNumber] = saved
+                    AppDatabase.fastMemoryCache[cleanNumber] = inserted.copy(id = newId)
                     nextTime?.let { scheduleRetry(context, newId, it) }
                 }
             } else {
@@ -210,7 +220,8 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
 
                 if (existing.status == CustomerStatus.VERBAL_CANCEL ||
                     existing.status == CustomerStatus.DELIVERED ||
-                    existing.status == CustomerStatus.MEETING
+                    existing.status == CustomerStatus.MEETING ||
+                    existing.status == CustomerStatus.SCHEDULED_PICKUP
                 ) {
                     val updated = existing.copy(
                         areaCallCount = updatedAreaCalls,
@@ -297,3 +308,4 @@ class CallLogMonitorReceiver : BroadcastReceiver() {
         }
     }
 }
+
