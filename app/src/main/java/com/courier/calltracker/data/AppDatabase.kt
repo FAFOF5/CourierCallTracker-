@@ -6,7 +6,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import java.util.concurrent.ConcurrentHashMap
 
-@Database(entities = [CustomerEntity::class], version = 4, exportSchema = false)
+@Database(entities = [CustomerEntity::class], version = 5, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun customerDao(): CustomerDao
 
